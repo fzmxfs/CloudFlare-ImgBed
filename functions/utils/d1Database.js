@@ -223,6 +223,32 @@ D1Database.prototype.getSetting = function(key) {
 };
 
 /**
+ * 通用查询：返回所有行（SQL 直查 files 表时用，绕开全量索引解析）
+ * @param {string} sql - 参数化 SQL
+ * @param {Array} params - 绑定参数
+ */
+D1Database.prototype.queryAll = function(sql, params) {
+    var stmt = this.db.prepare(sql);
+    if (params && params.length > 0) {
+        stmt = stmt.bind.apply(stmt, params);
+    }
+    return stmt.all().then(function(response) {
+        return response.results || [];
+    });
+};
+
+/**
+ * 通用查询：返回第一行
+ */
+D1Database.prototype.queryFirst = function(sql, params) {
+    var stmt = this.db.prepare(sql);
+    if (params && params.length > 0) {
+        stmt = stmt.bind.apply(stmt, params);
+    }
+    return stmt.first();
+};
+
+/**
  * 删除设置 (替代 KV.delete)
  */
 D1Database.prototype.deleteSetting = function(key) {

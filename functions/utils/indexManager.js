@@ -517,11 +517,10 @@ export async function readIndex(context, options = {}) {
         // 处理目录满足无头有尾的格式，根目录为空
         const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
 
-        // 处理挂起的操作
-        const mergeResult = await mergeOperationsToIndex(context);
-        if (!mergeResult.success) {
-            throw new Error('Failed to merge operations: ' + mergeResult.error);
-        }
+        // 注意：这里不再自动合并挂起的操作。合并要全量加载并重写整个索引
+        // （16k 文件时 JSON 解析就要 30ms+），远超免费版 10ms CPU 上限，
+        // 放在每次读列表里会让所有列表请求都超限。合并只走显式操作
+        //（管理端 merge-operations / 重建索引），读列表直接用现有索引。
 
         // 获取当前索引
         const index = await getIndex(context);
@@ -744,6 +743,206 @@ export async function readIndex(context, options = {}) {
             returnedCount: 0,
             success: false,
         };
+    }
+}
+
+/**
+ * 直接用 D1 SQL 查询文件列表（绕开全量索引解析）。
+ * 背景：免费版 CPU 只有 10ms，索引到 16k 文件时光 JSON.parse 就要 30ms+，
+ * readIndex 每次还要解析两次（合并一次、取数一次），列表请求必超限。
+ * files 表有 timestamp/directory/channel 等提取列和索引，SQL 分页只解析返回的 50 行。
+ * 语义与 readIndex 对齐：只含 TimeStamp 的文件、按 TimeStamp 倒序、id 升序作并列决胜；
+ * totalCount 是目录前缀下的递归计数，directFileCount 是当前目录的直接文件数。
+ * 仅 D1 可用；非 D1 返回 success:false，调用方回退到 readIndex。
+ */
+export async function listFilesFromD1(context, options = {}) {
+    const { env } = context;
+    const db = getDatabase(env);
+    if (!db || typeof db.queryAll !== 'function') {
+        return { success: false, error: 'D1 not available' };
+    }
+
+    try {
+        const {
+            search = '', directory = '', start = 0, count = 50,
+            channel = [], listType = [], accessStatus = [], label = [],
+            fileType = [], channelName = [], includeTags = [], excludeTags = [],
+            countOnly = false, includeSubdirFiles = false
+        } = options;
+        const toArr = v => Array.isArray(v) ? v : (v ? [v] : []);
+        const channelArr = toArr(channel), listTypeArr = toArr(listType),
+            accessStatusArr = toArr(accessStatus), labelArr = toArr(label),
+            fileTypeArr = toArr(fileType), channelNameArr = toArr(channelName),
+            includeTagsArr = toArr(includeTags), excludeTagsArr = toArr(excludeTags);
+        const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
+        const escLike = s => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+
+        // 非目录过滤条件（按加入顺序绑定参数）
+        const whereParts = ["timestamp IS NOT NULL"];
+        const params = [];
+        const addOr = (clauses, vals) => {
+            if (clauses.length === 0) return;
+            whereParts.push(clauses.length === 1 ? clauses[0] : '(' + clauses.join(' OR ') + ')');
+            params.push(...vals);
+        };
+
+        if (channelArr.length > 0) {
+            addOr(channelArr.map(() => "LOWER(channel) = LOWER(?)"), channelArr);
+        }
+        if (listTypeArr.length > 0) {
+            const cs = [], vs = [];
+            for (const lt of listTypeArr) {
+                if (lt === 'None') cs.push("(list_type IS NULL OR list_type = '' OR list_type = 'None')");
+                else { cs.push("list_type = ?"); vs.push(lt); }
+            }
+            addOr(cs, vs);
+        }
+        if (accessStatusArr.length > 0) {
+            const blocked = "(list_type = 'Block' OR (label = 'adult' AND (list_type IS NULL OR list_type != 'White')))";
+            const cs = accessStatusArr.map(s => s === 'blocked' ? blocked : (s === 'normal' ? `NOT ${blocked}` : null)).filter(Boolean);
+            addOr(cs, []);
+        }
+        if (labelArr.length > 0) {
+            const cs = [], vs = [];
+            for (const lb of labelArr) {
+                if (lb === 'normal') cs.push("(label IS NULL OR label = '' OR label = 'None' OR label = 'everyone')");
+                else { cs.push("label = ?"); vs.push(lb); }
+            }
+            addOr(cs, vs);
+        }
+        if (fileTypeArr.length > 0) {
+            const cs = [], vs = [];
+            for (const ft of fileTypeArr) {
+                if (ft === 'other') cs.push("(file_type IS NULL OR NOT (LOWER(file_type) LIKE 'image/%' OR LOWER(file_type) LIKE 'video/%' OR LOWER(file_type) LIKE 'audio/%'))");
+                else { cs.push("LOWER(file_type) LIKE ?"); vs.push(ft + '/%'); }
+            }
+            addOr(cs, vs);
+        }
+        if (channelNameArr.length > 0) {
+            const cs = [], vs = [];
+            for (const cn of channelNameArr) {
+                if (cn.includes(':')) {
+                    const [t, n] = cn.split(':', 2);
+                    cs.push("(channel = ? AND channel_name = ?)"); vs.push(t, n);
+                } else { cs.push("channel_name = ?"); vs.push(cn); }
+            }
+            addOr(cs, vs);
+        }
+        for (const tag of includeTagsArr) {
+            whereParts.push("EXISTS (SELECT 1 FROM json_each(json_extract(metadata, '$.Tags')) WHERE LOWER(value) = LOWER(?))");
+            params.push(tag);
+        }
+        for (const tag of excludeTagsArr) {
+            whereParts.push("NOT EXISTS (SELECT 1 FROM json_each(json_extract(metadata, '$.Tags')) WHERE LOWER(value) = LOWER(?))");
+            params.push(tag);
+        }
+        if (search) {
+            const like = '%' + escLike(search.toLowerCase()) + '%';
+            whereParts.push("(LOWER(file_name) LIKE ? ESCAPE '\\' OR LOWER(id) LIKE ? ESCAPE '\\')");
+            params.push(like, like);
+        }
+
+        const baseSql = whereParts.join(' AND ');
+        // 主集：目录前缀匹配（含子目录）；根目录不过滤。对应 readIndex 的 filteredFiles。
+        const mainDir = dirPrefix === '' ? null : { clause: "directory LIKE ? ESCAPE '\\'", vals: [escLike(dirPrefix) + '%'] };
+        const whereMain = mainDir ? baseSql + ' AND ' + mainDir.clause : baseSql;
+        const paramsMain = mainDir ? [...params, ...mainDir.vals] : params;
+        // 直接文件：Directory 恰好等于当前目录（根目录的 directory 列是 NULL）。
+        const directDir = dirPrefix === '' ? { clause: "directory IS NULL", vals: [] } : { clause: "directory = ?", vals: [dirPrefix] };
+        const whereDirect = baseSql + ' AND ' + directDir.clause;
+        const paramsDirect = [...params, ...directDir.vals];
+
+        let indexLastUpdated = Date.now();
+        try {
+            const metaStr = await db.get(INDEX_META_KEY);
+            if (metaStr) indexLastUpdated = JSON.parse(metaStr).lastUpdated || indexLastUpdated;
+        } catch (e) { /* 用 Date.now() 兜底 */ }
+
+        const totalRow = await db.queryFirst(`SELECT COUNT(*) AS c FROM files WHERE ${whereMain}`, paramsMain);
+        const totalCount = Number(totalRow?.c || 0);
+
+        if (countOnly) {
+            return { totalCount, indexLastUpdated, success: true };
+        }
+
+        // 分页：不含子目录时只取直接文件；含子目录时取主集
+        const pageWhere = includeSubdirFiles ? whereMain : whereDirect;
+        const pageParams = includeSubdirFiles ? paramsMain : paramsDirect;
+        const startIndex = Math.max(0, start);
+        let pageRows;
+        if (count === -1) {
+            pageRows = await db.queryAll(
+                `SELECT id, metadata FROM files WHERE ${pageWhere} ORDER BY timestamp DESC, id ASC`, pageParams);
+        } else {
+            pageRows = await db.queryAll(
+                `SELECT id, metadata FROM files WHERE ${pageWhere} ORDER BY timestamp DESC, id ASC LIMIT ? OFFSET ?`,
+                [...pageParams, Math.max(1, count), startIndex]);
+        }
+        const files = pageRows.map(row => ({ id: row.id, metadata: JSON.parse(row.metadata || '{}') }));
+
+        const directRow = await db.queryFirst(`SELECT COUNT(*) AS c FROM files WHERE ${whereDirect}`, paramsDirect);
+        const directFileCount = Number(directRow?.c || 0);
+
+        // 直接子目录：主集里 Directory 在当前目录之下且不等于当前目录的去重值，取第一级
+        const dirsClause = dirPrefix === ''
+            ? "directory IS NOT NULL"
+            : "directory LIKE ? ESCAPE '\\' AND directory != ?";
+        const dirsVals = dirPrefix === '' ? [] : [escLike(dirPrefix) + '%', dirPrefix];
+        const dirRows = await db.queryAll(
+            `SELECT DISTINCT directory AS d FROM files WHERE ${baseSql} AND ${dirsClause}`,
+            [...params, ...dirsVals]);
+        const directories = new Set();
+        for (const r of dirRows) {
+            const d = r.d;
+            if (!d || !d.startsWith(dirPrefix)) continue;
+            const rel = d.substring(dirPrefix.length);
+            const i = rel.indexOf('/');
+            if (i !== -1) directories.add(dirPrefix + rel.substring(0, i));
+        }
+
+        return {
+            files,
+            directories: Array.from(directories),
+            totalCount,
+            directFileCount,
+            directFolderCount: directories.size,
+            indexLastUpdated,
+            returnedCount: files.length,
+            success: true
+        };
+    } catch (error) {
+        console.error('Error listing files from D1:', error);
+        return {
+            files: [],
+            directories: [],
+            totalCount: 0,
+            indexLastUpdated: Date.now(),
+            returnedCount: 0,
+            success: false,
+            error: error.message
+        };
+    }
+}
+
+/**
+ * 直接用 D1 SQL 取去重标签（供标签联想用，避免全量解析索引）。
+ * 仅 D1 可用；非 D1 返回 success:false，调用方回退到 readIndex。
+ */
+export async function listDistinctTagsFromD1(context) {
+    const { env } = context;
+    const db = getDatabase(env);
+    if (!db || typeof db.queryAll !== 'function') {
+        return { success: false, error: 'D1 not available' };
+    }
+    try {
+        const rows = await db.queryAll(
+            "SELECT DISTINCT LOWER(TRIM(je.value)) AS tag FROM files, json_each(json_extract(metadata, '$.Tags')) AS je " +
+            "WHERE timestamp IS NOT NULL AND typeof(je.value) = 'text' AND TRIM(je.value) != ''");
+        const tags = rows.map(r => r.tag).filter(Boolean).sort();
+        return { success: true, tags };
+    } catch (error) {
+        console.error('Error listing distinct tags from D1:', error);
+        return { success: false, error: error.message };
     }
 }
 

@@ -120,143 +120,82 @@ function validateRequestBody(body) {
 }
 
 /**
- * 读取所有分块数据
+ * 读取单个分块的小 meta（新格式）。meta 很小，解析不花 CPU。
+ * 旧格式没有 meta 键，返回 null，调用方走旧格式兜底解析。
  * @param {Object} db - 数据库实例
  * @param {string} sessionId - 会话 ID
- * @param {number} totalChunks - 总分块数
- * @returns {Promise<{success: boolean, chunks?: Array, error?: string, missingChunks?: Array}>}
+ * @param {number} chunkId - 分块 ID
+ * @returns {Promise<Object|null>}
  */
-async function readAllChunks(db, sessionId, totalChunks) {
-  const chunks = [];
-  const missingChunks = [];
-
-  // 读取所有分块 (0 到 totalChunks-1)
-  for (let chunkId = 0; chunkId < totalChunks; chunkId++) {
-    const chunkKey = `chunk_${sessionId}_${chunkId}`;
-    
-    try {
-      const chunkDataStr = await db.get(chunkKey);
-      
-      if (!chunkDataStr) {
-        missingChunks.push(chunkId);
-        continue;
-      }
-
-      const chunkData = JSON.parse(chunkDataStr);
-      
-      // 验证分块数据结构
-      if (!chunkData || !Array.isArray(chunkData.data)) {
-        missingChunks.push(chunkId);
-        continue;
-      }
-
-      chunks.push({
-        chunkId: parseInt(chunkData.chunkId, 10),
-        data: chunkData.data,
-        recordCount: chunkData.recordCount || chunkData.data.length,
-      });
-    } catch (error) {
-      console.error(`Error reading chunk ${chunkId}:`, error);
-      missingChunks.push(chunkId);
-    }
-  }
-
-  if (missingChunks.length > 0) {
-    return {
-      success: false,
-      error: `Missing chunks: ${missingChunks.join(', ')}`,
-      missingChunks,
-    };
-  }
-
-  return { success: true, chunks };
-}
-
-/**
- * 组装分块为完整索引
- * @param {Array} chunks - 分块数组
- * @returns {Array} 完整的文件记录数组
- */
-function assembleChunks(chunks) {
-  // 按 chunkId 排序确保顺序正确
-  chunks.sort((a, b) => a.chunkId - b.chunkId);
-
-  // 合并所有分块的数据
-  const allFiles = [];
-  for (const chunk of chunks) {
-    allFiles.push(...chunk.data);
-  }
-
-  return allFiles;
-}
-
-/**
- * 保存分块索引到数据库
- * @param {Object} db - 数据库实例
- * @param {Array} files - 文件记录数组
- * @param {Object} env - 环境变量
- * @returns {Promise<{success: boolean, metadata?: Object, error?: string}>}
- */
-async function saveIndex(db, files, env) {
+async function readChunkMeta(db, sessionId, chunkId) {
   try {
-    const chunkSize = getIndexChunkSize(env);
-    const chunks = [];
-    
-    // 将文件数组分块
-    for (let i = 0; i < files.length; i += chunkSize) {
-      const chunk = files.slice(i, i + chunkSize);
-      chunks.push(chunk);
-    }
-
-    // 计算各渠道容量统计
-    const channelStats = {};
-    let totalSizeMB = 0;
-
-    for (const file of files) {
-      const channelName = file.metadata?.ChannelName;
-      const fileSize = parseFloat(file.metadata?.FileSize) || 0;
-
-      totalSizeMB += fileSize;
-
-      if (channelName) {
-        if (!channelStats[channelName]) {
-          channelStats[channelName] = { usedMB: 0, fileCount: 0 };
-        }
-        channelStats[channelName].usedMB += fileSize;
-        channelStats[channelName].fileCount += 1;
-      }
-    }
-
-    const lastUpdated = Date.now();
-
-    // 保存索引元数据
-    const metadata = {
-      lastUpdated,
-      totalCount: files.length,
-      totalSizeMB: Math.round(totalSizeMB * 100) / 100,
-      channelStats,
-      lastOperationId: null, // 重建后清除操作 ID
-      chunkCount: chunks.length,
-      chunkSize: chunkSize,
-    };
-
-    await db.put(INDEX_META_KEY, JSON.stringify(metadata));
-
-    // 保存各个分块
-    const savePromises = chunks.map((chunk, chunkId) => {
-      const chunkKey = `${INDEX_KEY}_${chunkId}`;
-      return db.put(chunkKey, JSON.stringify(chunk));
-    });
-
-    await Promise.all(savePromises);
-
-    console.log(`Saved index: ${chunks.length} chunks, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
-
-    return { success: true, metadata };
+    const metaStr = await db.get(`chunk_${sessionId}_${chunkId}_meta`);
+    if (!metaStr) return null;
+    const meta = JSON.parse(metaStr);
+    if (!meta || typeof meta.recordCount !== 'number') return null;
+    return meta;
   } catch (error) {
-    console.error('Error saving index:', error);
-    return { success: false, error: error.message };
+    return null;
   }
+}
+
+/**
+ * 把一个临时分块原样拷贝成索引分块（不经过全量解析/重组）。
+ * 新格式：临时分块存的就是索引分块的数组 JSON，直接原样拷贝字符串，
+ * 统计信息用 chunk.js 写入的小 meta 汇总，整个 finalize 只解析 34 个小 meta。
+ * 旧格式兜底：临时分块是 {chunkId, data, recordCount} 包装，需要解析
+ *（只在部署切换期、旧分块尚未清理时才有，解析可能超限但不影响新分块）。
+ * @returns {Promise<{recordCount: number, totalSizeMB: number, channelStats: Object}>}
+ */
+async function copyChunkToIndex(db, sessionId, chunkId) {
+  const chunkKey = `chunk_${sessionId}_${chunkId}`;
+  const indexKey = `${INDEX_KEY}_${chunkId}`;
+  const meta = await readChunkMeta(db, sessionId, chunkId);
+
+  if (meta) {
+    const raw = await db.get(chunkKey);
+    if (typeof raw !== 'string' || !raw.startsWith('[') || !raw.trimEnd().endsWith(']')) {
+      throw new Error(`Chunk ${chunkId} has invalid raw data`);
+    }
+    await db.put(indexKey, raw);
+    return {
+      recordCount: meta.recordCount,
+      totalSizeMB: meta.totalSizeMB || 0,
+      channelStats: meta.channelStats || {},
+    };
+  }
+
+  // 旧格式兜底
+  const wrappedStr = await db.get(chunkKey);
+  if (!wrappedStr) {
+    throw new Error(`Missing chunk: ${chunkId}`);
+  }
+  const wrapped = JSON.parse(wrappedStr);
+  if (!wrapped || !Array.isArray(wrapped.data)) {
+    throw new Error(`Chunk ${chunkId} has invalid data`);
+  }
+  const data = wrapped.data;
+  let totalSizeMB = 0;
+  const channelStats = {};
+  for (const file of data) {
+    const channelName = file.metadata?.ChannelName;
+    const fileSize = parseFloat(file.metadata?.FileSize) || 0;
+    totalSizeMB += fileSize;
+    if (channelName) {
+      if (!channelStats[channelName]) channelStats[channelName] = { usedMB: 0, fileCount: 0 };
+      channelStats[channelName].usedMB += fileSize;
+      channelStats[channelName].fileCount += 1;
+    }
+  }
+  await db.put(indexKey, JSON.stringify(data));
+  return { recordCount: data.length, totalSizeMB, channelStats };
+}
+
+/**
+ * 写索引元数据
+ */
+async function saveIndexMeta(db, metadata) {
+  await db.put(INDEX_META_KEY, JSON.stringify(metadata));
 }
 
 /**
@@ -274,6 +213,11 @@ async function cleanupChunks(db, sessionId, totalChunks) {
     deletePromises.push(
       db.delete(chunkKey).catch(error => {
         console.warn(`Failed to delete chunk ${chunkKey}:`, error);
+      })
+    );
+    deletePromises.push(
+      db.delete(chunkKey + '_meta').catch(error => {
+        console.warn(`Failed to delete chunk meta ${chunkKey}_meta:`, error);
       })
     );
   }
@@ -351,61 +295,79 @@ export async function onRequestPost(context) {
 
     // 5. 处理空索引的情况
     if (totalChunks === 0 || totalFiles === 0) {
-      // 保存空索引
-      const saveResult = await saveIndex(db, [], env);
-      if (!saveResult.success) {
-        return errorResponse('Failed to save empty index', 500, saveResult.error);
-      }
-
-      // 清理旧的索引分块
+      const chunkSize = getIndexChunkSize(env);
+      const emptyMeta = {
+        lastUpdated: Date.now(),
+        totalCount: 0,
+        totalSizeMB: 0,
+        channelStats: {},
+        lastOperationId: null,
+        chunkCount: 0,
+        chunkSize,
+      };
+      await saveIndexMeta(db, emptyMeta);
       await cleanupOldIndexChunks(db, 0);
-
       return jsonResponse({
         success: true,
         indexedCount: 0,
-        lastUpdated: saveResult.metadata.lastUpdated,
+        lastUpdated: emptyMeta.lastUpdated,
       });
     }
 
-    // 读取所有分块
-    const chunksResult = await readAllChunks(db, sessionId, totalChunks);
-    if (!chunksResult.success) {
-      return errorResponse('Failed to read chunks', 400, chunksResult.error);
+    // 逐块原样拷贝到索引（不经过全量解析/重组，避免超 CPU 上限）
+    const channelStats = {};
+    let totalSizeMB = 0;
+    let indexedCount = 0;
+    const missingChunks = [];
+    for (let chunkId = 0; chunkId < totalChunks; chunkId++) {
+      try {
+        const r = await copyChunkToIndex(db, sessionId, chunkId);
+        indexedCount += r.recordCount;
+        totalSizeMB += r.totalSizeMB;
+        for (const [ch, st] of Object.entries(r.channelStats)) {
+          if (!channelStats[ch]) channelStats[ch] = { usedMB: 0, fileCount: 0 };
+          channelStats[ch].usedMB += st.usedMB;
+          channelStats[ch].fileCount += st.fileCount;
+        }
+      } catch (error) {
+        console.error(`Error copying chunk ${chunkId}:`, error);
+        missingChunks.push(chunkId);
+      }
+    }
+    if (missingChunks.length > 0) {
+      return errorResponse('Failed to read chunks', 400, `Missing chunks: ${missingChunks.join(', ')}`);
+    }
+    if (indexedCount !== totalFiles) {
+      console.warn(`File count mismatch: expected ${totalFiles}, got ${indexedCount}`);
     }
 
-    // 7. 组装分块为完整索引
-    const allFiles = assembleChunks(chunksResult.chunks);
-
-    // 8. 验证文件数量
-    if (allFiles.length !== totalFiles) {
-      console.warn(`File count mismatch: expected ${totalFiles}, got ${allFiles.length}`);
-      // 不作为错误处理，继续保存实际获取的文件数量
-    }
-
-    // 9. 清理旧的索引分块（在保存新索引之前）
+    // 清理旧的索引分块（在写新元数据之前）
     const chunkSize = getIndexChunkSize(env);
-    const newChunkCount = Math.ceil(allFiles.length / chunkSize);
+    const newChunkCount = totalChunks; // 临时分块与索引分块一一对应（同为 chunkSize）
     await cleanupOldIndexChunks(db, newChunkCount);
 
-    // 10. 保存新索引
-    const saveResult = await saveIndex(db, allFiles, env);
-    if (!saveResult.success) {
-      return errorResponse('Failed to save index', 500, saveResult.error);
-    }
+    const metadata = {
+      lastUpdated: Date.now(),
+      totalCount: indexedCount,
+      totalSizeMB: Math.round(totalSizeMB * 100) / 100,
+      channelStats,
+      lastOperationId: null, // 重建后清除操作 ID
+      chunkCount: newChunkCount,
+      chunkSize,
+    };
+    await saveIndexMeta(db, metadata);
 
-    // 11. 清理临时分块数据
-    // 使用 waitUntil 异步清理，不阻塞响应
+    // 清理临时分块数据（含 meta 键），用 waitUntil 异步清理，不阻塞响应
     if (context.waitUntil) {
       context.waitUntil(cleanupChunks(db, sessionId, totalChunks));
     } else {
       await cleanupChunks(db, sessionId, totalChunks);
     }
 
-    // 12. 返回成功响应
     return jsonResponse({
       success: true,
-      indexedCount: allFiles.length,
-      lastUpdated: saveResult.metadata.lastUpdated,
+      indexedCount,
+      lastUpdated: metadata.lastUpdated,
     });
 
   } catch (error) {

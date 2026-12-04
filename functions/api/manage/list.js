@@ -1,5 +1,5 @@
 import {
-    readIndex, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
+    readIndex, listFilesFromD1, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
@@ -119,9 +119,9 @@ export async function onRequest(context) {
             });
         }
 
-        // 普通查询：只返回总数
+        // 普通查询：只返回总数（优先 SQL 直查，避免全量解析索引）
         if (count === -1 && sum) {
-            const result = await readIndex(context, {
+            let result = await listFilesFromD1(context, {
                 search,
                 directory: dir,
                 channel: channelArray,
@@ -134,6 +134,21 @@ export async function onRequest(context) {
                 excludeTags: excludeTagsArray,
                 countOnly: true
             });
+            if (!result.success) {
+                result = await readIndex(context, {
+                    search,
+                    directory: dir,
+                    channel: channelArray,
+                    listType: listTypeArray,
+                    accessStatus: accessStatusArray,
+                    label: labelArray,
+                    fileType: fileTypeArray,
+                    channelName: channelNameArray,
+                    includeTags: includeTagsArray,
+                    excludeTags: excludeTagsArray,
+                    countOnly: true
+                });
+            }
 
             return new Response(JSON.stringify({
                 sum: result.totalCount,
@@ -143,8 +158,8 @@ export async function onRequest(context) {
             });
         }
 
-        // 普通查询：返回数据
-        const result = await readIndex(context, {
+        // 普通查询：返回数据（优先 SQL 直查，失败再回退到索引）
+        let result = await listFilesFromD1(context, {
             search,
             directory: dir,
             start,
@@ -159,6 +174,23 @@ export async function onRequest(context) {
             excludeTags: excludeTagsArray,
             includeSubdirFiles: recursive,
         });
+        if (!result.success) {
+            result = await readIndex(context, {
+                search,
+                directory: dir,
+                start,
+                count,
+                channel: channelArray,
+                listType: listTypeArray,
+                accessStatus: accessStatusArray,
+                label: labelArray,
+                fileType: fileTypeArray,
+                channelName: channelNameArray,
+                includeTags: includeTagsArray,
+                excludeTags: excludeTagsArray,
+                includeSubdirFiles: recursive,
+            });
+        }
 
         // 索引读取失败，直接从 KV 中获取所有文件记录
         if (!result.success) {

@@ -327,20 +327,34 @@ export async function onRequestPost(context) {
     // 6. 获取数据库实例
     const db = getDatabase(env);
 
-    // 存储分块数据到 KV
-    // 使用格式: chunk_{sessionId}_{chunkId}
+    // 存储分块数据。数据数组原样存为索引分块格式（finalize 直接原样拷贝，不解析），
+    // 统计信息存一个小 meta 键（finalize 只解析小 meta、汇总统计，避免全量解析）。
+    // 注意：改动存储格式的同时要同步改 finalize.js（两者同一次部署上线）。
     const chunkKey = `chunk_${sessionId}_${chunkId}`;
-    
-    const chunkData = {
+    let chunkTotalSizeMB = 0;
+    const chunkChannelStats = {};
+    for (const file of sanitizedData) {
+      const channelName = file.metadata?.ChannelName;
+      const fileSize = parseFloat(file.metadata?.FileSize) || 0;
+      chunkTotalSizeMB += fileSize;
+      if (channelName) {
+        if (!chunkChannelStats[channelName]) chunkChannelStats[channelName] = { usedMB: 0, fileCount: 0 };
+        chunkChannelStats[channelName].usedMB += fileSize;
+        chunkChannelStats[channelName].fileCount += 1;
+      }
+    }
+    const chunkMeta = {
       chunkId,
       sessionId,
-      data: sanitizedData,
       checksum: calculatedChecksum,
       storedAt: Date.now(),
       recordCount: sanitizedData.length,
+      totalSizeMB: Math.round(chunkTotalSizeMB * 100) / 100,
+      channelStats: chunkChannelStats,
     };
 
-    await db.put(chunkKey, JSON.stringify(chunkData));
+    await db.put(chunkKey, JSON.stringify(sanitizedData));
+    await db.put(chunkKey + '_meta', JSON.stringify(chunkMeta));
 
     // 8. 返回成功响应
     return jsonResponse({
