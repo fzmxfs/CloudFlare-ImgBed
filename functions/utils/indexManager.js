@@ -1107,6 +1107,151 @@ export async function getIndexInfo(context, options = {}) {
     }
 }
 
+/**
+ * 用 D1 SQL 直接算管理端总览统计（供 list?action=info），不解析整个索引。
+ * 与 getIndexInfo 返回完全相同的结构；D1 不可用时返回 success:false，调用方回退到 getIndexInfo。
+ * 全部聚合都在 D1 里做，只回传分组后的少量行，Worker 侧 CPU 占用与文件总数无关。
+ * 语义对齐点：只算 timestamp IS NOT NULL 的行（与索引重建时跳过无 TimeStamp 的行一致）；
+ * 根目录在提取列里是 NULL（与 listFilesFromD1 一致）；目录/渠道/类型统计的归一化规则与 getIndexInfo 相同。
+ */
+export async function getIndexInfoFromD1(context, options = {}) {
+    try {
+        const { env } = context;
+        const db = getDatabase(env);
+        if (!db || typeof db.queryAll !== 'function') {
+            return { success: false, error: 'D1 not available' };
+        }
+
+        const baseFilter = 'timestamp IS NOT NULL';
+
+        const totalRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c, ROUND(COALESCE(SUM(CAST(file_size AS REAL)), 0), 2) AS mb FROM files WHERE ${baseFilter}`);
+        const totalFiles = Number(totalRow?.c || 0);
+
+        const channelRows = await db.queryAll(
+            `SELECT channel, COUNT(*) AS c FROM files WHERE ${baseFilter} GROUP BY channel`);
+        const channelStats = Object.create(null);
+        for (const row of channelRows) {
+            const key = normalizeChannel(row.channel);
+            channelStats[key] = (channelStats[key] || 0) + Number(row.c || 0);
+        }
+
+        const directoryRows = await db.queryAll(
+            `SELECT directory, COUNT(*) AS c FROM files WHERE ${baseFilter} GROUP BY directory`);
+        const directoryStats = Object.create(null);
+        for (const row of directoryRows) {
+            // 根目录在提取列里是 NULL；id 不含 '/' 的空目录文件也是根目录，
+            // 与 getIndexInfo 的 `metadata.Directory || extractDirectory(id) || '/'` 一致。
+            // id 含 '/' 但 Directory 为空的极少数行在下面单独处理。
+            const key = row.directory ? row.directory : '/';
+            directoryStats[key] = (directoryStats[key] || 0) + Number(row.c || 0);
+        }
+        const slashIdRows = await db.queryAll(
+            `SELECT id FROM files WHERE ${baseFilter} AND directory IS NULL AND instr(id, '/') > 0`);
+        for (const row of slashIdRows) {
+            directoryStats['/'] = (directoryStats['/'] || 0) - 1;
+            const dir = extractDirectory(row.id) || '/';
+            directoryStats[dir] = (directoryStats[dir] || 0) + 1;
+        }
+
+        const typeRows = await db.queryAll(
+            `SELECT list_type, label, COUNT(*) AS c FROM files WHERE ${baseFilter} GROUP BY list_type, label`);
+        const typeStats = Object.create(null);
+        for (const row of typeRows) {
+            let listType = row.list_type || 'None';
+            const label = row.label || 'None';
+            if (listType !== 'White' && label === 'adult') {
+                listType = 'Block';
+            }
+            typeStats[listType] = (typeStats[listType] || 0) + Number(row.c || 0);
+        }
+
+        // 新旧文件：索引里 files[0] 最新、最后一条最旧；排序与 listFilesFromD1 一致。
+        const newestRow = await db.queryFirst(
+            `SELECT id, metadata FROM files WHERE ${baseFilter} ORDER BY timestamp DESC, id ASC LIMIT 1`);
+        const oldestRow = await db.queryFirst(
+            `SELECT id, metadata FROM files WHERE ${baseFilter} ORDER BY timestamp ASC, id ASC LIMIT 1`);
+        const newestFile = newestRow ? { id: newestRow.id, metadata: JSON.parse(newestRow.metadata || '{}') } : null;
+        const oldestFile = oldestRow ? { id: oldestRow.id, metadata: JSON.parse(oldestRow.metadata || '{}') } : null;
+
+        // 趋势：先拿时间范围复用 createUploadTrendAccumulator 的分桶逻辑，
+        // 再用一条按（天、渠道、渠道名）聚合的 SQL 把计数喂进去。
+        const rangeRow = await db.queryFirst(
+            `SELECT MIN(timestamp) AS mn, MAX(timestamp) AS mx FROM files WHERE ${baseFilter}`);
+        const minTs = Number(rangeRow?.mn || 0);
+        const maxTs = Number(rangeRow?.mx || 0);
+        const accumulator = createUploadTrendAccumulator(
+            minTs > 0 && maxTs > 0
+                ? [{ metadata: { TimeStamp: maxTs } }, { metadata: { TimeStamp: minTs } }]
+                : [],
+            options);
+        if (accumulator.enabled) {
+            const tzMs = accumulator.timezoneOffset * 60 * 1000;
+            const trendRows = await db.queryAll(
+                `SELECT CAST((timestamp - ?) / 86400000 AS INTEGER) AS day, channel, channel_name, COUNT(*) AS c ` +
+                `FROM files WHERE ${baseFilter} GROUP BY day, channel, channel_name`,
+                [tzMs]);
+            for (const row of trendRows) {
+                const channel = normalizeChannel(row.channel);
+                addUploadTrendPoints(accumulator, Number(row.day), channel, row.channel_name, Number(row.c || 0));
+            }
+        }
+
+        return {
+            success: true,
+            totalFiles,
+            lastUpdated: Date.now(),
+            channelStats,
+            directoryStats,
+            typeStats,
+            uploadTrend: finalizeUploadTrend(accumulator),
+            oldestFile,
+            newestFile
+        };
+    } catch (error) {
+        console.error('Error getting index info from D1:', error);
+        return { success: false, error: error.message };
+    }
+}
+
+/**
+ * 用 D1 SQL 直接算容量统计（供 quota GET），与 getIndexMeta 的
+ * channelStats/totalSizeMB/totalCount 语义一致，但数值是实时的，
+ * 不再冻结在上次重建/合并的时间点。
+ * saveChunkedIndex 里 channelStats 按 ChannelName 分组、usedMB 累加 FileSize（MB 文本），这里同样。
+ */
+export async function getQuotaStatsFromD1(context) {
+    try {
+        const { env } = context;
+        const db = getDatabase(env);
+        if (!db || typeof db.queryAll !== 'function') {
+            return { success: false, error: 'D1 not available' };
+        }
+        const totalRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c, ROUND(COALESCE(SUM(CAST(file_size AS REAL)), 0), 2) AS mb FROM files WHERE timestamp IS NOT NULL`);
+        const nameRows = await db.queryAll(
+            `SELECT channel_name, COUNT(*) AS c, SUM(CAST(file_size AS REAL)) AS mb ` +
+            `FROM files WHERE timestamp IS NOT NULL AND channel_name IS NOT NULL AND channel_name != '' GROUP BY channel_name`);
+        const channelStats = {};
+        for (const row of nameRows) {
+            channelStats[row.channel_name] = {
+                usedMB: Number(row.mb || 0),
+                fileCount: Number(row.c || 0)
+            };
+        }
+        return {
+            success: true,
+            totalCount: Number(totalRow?.c || 0),
+            totalSizeMB: Number(totalRow?.mb || 0),
+            channelStats,
+            lastUpdated: Date.now()
+        };
+    } catch (error) {
+        console.error('Error getting quota stats from D1:', error);
+        return { success: false, error: error.message };
+    }
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_TREND_MAX_POINTS = 90;
 const MAX_TREND_POINTS = 366;
@@ -1291,7 +1436,7 @@ function addUploadTrendPoint(accumulator, metadata, channel) {
     addTrendGroupPoint(accumulator.channelNameGroups, channelName, bucketIndex);
 }
 
-function addTrendGroupPoint(groups, key, bucketIndex) {
+function addTrendGroupPoint(groups, key, bucketIndex, count = 1) {
     const normalizedKey = normalizeTrendKey(key);
     let entry = groups.get(normalizedKey);
     if (!entry) {
@@ -1302,8 +1447,31 @@ function addTrendGroupPoint(groups, key, bucketIndex) {
         groups.set(normalizedKey, entry);
     }
 
-    entry.total += 1;
-    entry.buckets.set(bucketIndex, (entry.buckets.get(bucketIndex) || 0) + 1);
+    entry.total += count;
+    entry.buckets.set(bucketIndex, (entry.buckets.get(bucketIndex) || 0) + count);
+}
+
+/**
+ * 把一组已按（天、渠道、渠道名）聚合好的计数喂给趋势累计器，
+ * 与 addUploadTrendPoint 逐条喂的效果一致，但不需要逐条读文件。
+ * dayNumber 已是按 accumulator.timezoneOffset 算好的本地天数，
+ * channel 已是 normalizeChannel 之后的值。
+ */
+function addUploadTrendPoints(accumulator, dayNumber, channel, channelName, count) {
+    if (!accumulator.enabled) {
+        return;
+    }
+
+    const bucketIndex = Math.floor((dayNumber - accumulator.startDay) / accumulator.bucketSizeDays);
+    if (bucketIndex < 0 || bucketIndex >= accumulator.bucketCount) {
+        return;
+    }
+
+    const normalizedChannelName = normalizeTrendKey(channelName, channel);
+
+    accumulator.total[bucketIndex] += count;
+    addTrendGroupPoint(accumulator.channelGroups, channel, bucketIndex, count);
+    addTrendGroupPoint(accumulator.channelNameGroups, normalizedChannelName, bucketIndex, count);
 }
 
 function buildTrendSeries(groups, bucketCount, seriesLimit) {

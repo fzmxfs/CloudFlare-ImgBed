@@ -1,6 +1,6 @@
 import {
     readIndex, listFilesFromD1, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
-    getIndexInfo, getIndexStorageStats
+    getIndexInfo, getIndexInfoFromD1, getIndexStorageStats
 } from '../../utils/indexManager.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
@@ -105,15 +105,19 @@ export async function onRequest(context) {
             });
         }
 
-        // 特殊操作：获取索引信息
+        // 特殊操作：获取索引信息（优先 SQL 直查，不解析整个索引；D1 不可用时回退到索引）
         if (action === 'info') {
-            const info = await getIndexInfo(context, {
+            const infoOptions = {
                 timezoneOffset: url.searchParams.get('timezoneOffset'),
                 maxPoints: url.searchParams.get('trendMaxPoints'),
                 seriesLimit: url.searchParams.get('trendSeriesLimit'),
                 startDate: url.searchParams.get('trendStartDate'),
                 endDate: url.searchParams.get('trendEndDate')
-            });
+            };
+            let info = await getIndexInfoFromD1(context, infoOptions);
+            if (!info || !info.success) {
+                info = await getIndexInfo(context, infoOptions);
+            }
             return new Response(JSON.stringify(info), {
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });

@@ -1,10 +1,10 @@
 /**
  * 容量配额管理 API
- * GET: 获取各渠道容量统计（从索引元数据读取）
+ * GET: 获取各渠道容量统计（优先 D1 SQL 直查，D1 不可用时回退到索引元数据）
  * POST: 重新统计容量（触发索引重建）
  */
 
-import { getIndexMeta, rebuildIndex } from '../../utils/indexManager.js';
+import { getIndexMeta, getQuotaStatsFromD1, rebuildIndex } from '../../utils/indexManager.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -33,10 +33,11 @@ export async function onRequest(context) {
     return new Response('Method not allowed', { status: 405, headers: corsHeaders });
 }
 
-// 获取各渠道容量统计（从索引元数据读取）
+// 获取各渠道容量统计（优先 SQL 直查，实时数值；D1 不可用时回退到索引元数据）
 async function getQuotaStats(context) {
     try {
-        const indexMeta = await getIndexMeta(context);
+        const live = await getQuotaStatsFromD1(context);
+        const indexMeta = live && live.success ? live : await getIndexMeta(context);
 
         return new Response(JSON.stringify({
             success: true,
