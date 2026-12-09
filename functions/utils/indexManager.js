@@ -925,6 +925,66 @@ export async function listFilesFromD1(context, options = {}) {
 }
 
 /**
+ * 直接用 D1 SQL 按 IP 分组统计（供管理后台自定义配置列表用，避免全量解析索引）。
+ * 仅 D1 可用；非 D1 返回 success:false，调用方回退到 readIndex。
+ * 语义与旧 dealByIP 一致：跳过无 UploadIP 的行；address 取该 IP 的
+ * upload_address（同 IP 正常只有一种归属地），无则 '未知'；按 count 倒序。
+ */
+export async function listIpGroupsFromD1(context) {
+    try {
+        const { env } = context;
+        const db = getDatabase(env);
+        if (!db || typeof db.queryAll !== 'function') {
+            return { success: false, error: 'D1 not available' };
+        }
+        const rows = await db.queryAll(
+            `SELECT upload_ip AS ip, MAX(upload_address) AS address, COUNT(*) AS c ` +
+            `FROM files WHERE upload_ip IS NOT NULL AND upload_ip != '' ` +
+            `GROUP BY upload_ip ORDER BY c DESC, ip ASC`);
+        const groups = rows.map(row => ({
+            ip: row.ip,
+            address: row.address || '未知',
+            count: Number(row.c || 0),
+        }));
+        return { groups, success: true };
+    } catch (error) {
+        console.error('Error listing IP groups from D1:', error);
+        return { groups: [], success: false, error: error.message };
+    }
+}
+
+/**
+ * 直接用 D1 SQL 取某 IP 的文件页（供管理后台自定义配置 files 接口用，避免全量解析索引）。
+ * 排序与 listFilesFromD1 一致：timestamp 倒序、id 正序；只返回该页的 id + metadata，
+ * total 为该 IP 的文件总数。D1 不可用时返回 success:false，调用方回退到 readIndex。
+ */
+export async function listFilesByIpFromD1(context, options = {}) {
+    const { ip, start = 0, count = 20 } = options;
+    if (!ip) {
+        return { success: false, error: 'Missing ip parameter' };
+    }
+    try {
+        const { env } = context;
+        const db = getDatabase(env);
+        if (!db || typeof db.queryAll !== 'function' || typeof db.queryFirst !== 'function') {
+            return { success: false, error: 'D1 not available' };
+        }
+        const totalRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c FROM files WHERE upload_ip = ?`, [ip]);
+        const total = Number(totalRow?.c || 0);
+        const pageRows = await db.queryAll(
+            `SELECT id, metadata FROM files WHERE upload_ip = ? ` +
+            `ORDER BY timestamp DESC, id ASC LIMIT ? OFFSET ?`,
+            [ip, Math.max(1, count), Math.max(0, start)]);
+        const files = pageRows.map(row => ({ id: row.id, metadata: JSON.parse(row.metadata || '{}') }));
+        return { files, total, success: true };
+    } catch (error) {
+        console.error('Error listing files by IP from D1:', error);
+        return { files: [], total: 0, success: false, error: error.message };
+    }
+}
+
+/**
  * 直接用 D1 SQL 取去重标签（供标签联想用，避免全量解析索引）。
  * 仅 D1 可用；非 D1 返回 success:false，调用方回退到 readIndex。
  */
