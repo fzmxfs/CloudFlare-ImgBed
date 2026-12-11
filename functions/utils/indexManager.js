@@ -38,7 +38,7 @@
  */
 
 import { getDatabase, checkDatabaseConfig } from './databaseAdapter.js';
-import { getFileTypeCategory } from './mimeTypes.js';
+import { getFileTypeCategory, FILE_TYPES_BY_EXTENSION } from './mimeTypes.js';
 
 const INDEX_KEY = 'manage@index';
 const INDEX_META_KEY = 'manage@index@meta'; // 索引元数据键
@@ -799,7 +799,10 @@ export async function listFilesFromD1(context, options = {}) {
         }
         if (accessStatusArr.length > 0) {
             const blocked = "(list_type = 'Block' OR (label = 'adult' AND (list_type IS NULL OR list_type != 'White')))";
-            const cs = accessStatusArr.map(s => s === 'blocked' ? blocked : (s === 'normal' ? `NOT ${blocked}` : null)).filter(Boolean);
+            // “正常”不能写成 NOT (blocked)：SQL 三值逻辑下 list_type/label 为 NULL 的行
+            // 会让整个表达式为 NULL 而被排除。直接写正常的正向条件。
+            const normal = `(list_type IS NULL OR list_type != 'Block') AND (label IS NULL OR label != 'adult' OR list_type = 'White')`;
+            const cs = accessStatusArr.map(s => s === 'blocked' ? blocked : (s === 'normal' ? normal : null)).filter(Boolean);
             addOr(cs, []);
         }
         if (labelArr.length > 0) {
@@ -1003,6 +1006,251 @@ export async function listDistinctTagsFromD1(context) {
     } catch (error) {
         console.error('Error listing distinct tags from D1:', error);
         return { success: false, error: error.message };
+    }
+}
+
+// ============= 前台 SQL 直查（公开列表 / 随机图） =============
+// 背景：免费版 CPU 只有 10ms，前台两个接口原来都 readIndex count:-1 全量
+// 取回 16k 文件再在 JS 里过滤/分页/挑随机，每次缓存未命中都要解析约 10MB
+// 索引（两次约 66ms），必超限。改成 D1 SQL 直查后每次只解析返回的少量行。
+// 注意：两个接口的“功能已禁用返回 403”检查本来就在 onRequest 里、
+// 在任何 readIndex 调用之前，所以 403 路径本来就不解析索引；这里改的是
+// 功能启用后的缓存未命中路径。D1 不可用时返回 success:false，调用方回退旧路。
+
+// 公开列表按扩展名分类型的扩展名表，与 functions/api/public/list.js
+// 旧的 JS 过滤（imageExts/videoExts/audioExts）逐字一致。
+// 注意 ogg 同时在 video 和 audio 里；other = 不属于以上三类。
+export const PUBLIC_LIST_IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif'];
+export const PUBLIC_LIST_VIDEO_EXTS = ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'mkv', 'avi', '3gp', 'mpeg', 'mpg', 'flv', 'wmv', 'ts', 'rmvb'];
+export const PUBLIC_LIST_AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'wma', 'ape', 'opus'];
+
+// 扩展名 → MIME 推断 CASE（与 mimeTypes.js 的 FILE_TYPES_BY_EXTENSION 同步），
+// 用于在 SQL 里复现 matchesFileType 的“FileType 缺失/通用时按扩展名兜底”逻辑。
+// LIKE '%.ext' 只匹配以该扩展名结尾的 id，即 getFileExtension 取到的扩展名。
+const INFERRED_MIME_CASE = (() => {
+    const whens = [];
+    for (const [ext, mime] of FILE_TYPES_BY_EXTENSION) {
+        whens.push(`WHEN LOWER(id) LIKE '%.${ext}' THEN '${mime}'`);
+    }
+    return `(CASE ${whens.join(' ')} ELSE '' END)`;
+})();
+
+const GENERIC_MIME_TYPES = ['application/octet-stream', 'binary/octet-stream', 'application/x-www-form-urlencoded'];
+const GENERIC_MIME_LIST = GENERIC_MIME_TYPES.map(t => `'${t}'`).join(', ');
+
+// 公开列表的类型过滤 SQL 片段（按扩展名，与旧 JS 的 getFileExt 判定一致）。
+// fileType: ''=不过滤，'image'/'video'/'audio'/'other'；未知值按不过滤处理（与旧 switch default 一致）。
+function buildPublicTypeClause(fileType) {
+    const likeList = exts => '(' + exts.map(e => `LOWER(id) LIKE '%.${e}'`).join(' OR ') + ')';
+    switch (fileType) {
+        case 'image': return likeList(PUBLIC_LIST_IMAGE_EXTS);
+        case 'video': return likeList(PUBLIC_LIST_VIDEO_EXTS);
+        case 'audio': return likeList(PUBLIC_LIST_AUDIO_EXTS);
+        case 'other':
+            return `NOT (${likeList(PUBLIC_LIST_IMAGE_EXTS)} OR ${likeList(PUBLIC_LIST_VIDEO_EXTS)} OR ${likeList(PUBLIC_LIST_AUDIO_EXTS)})`;
+        default: return '';
+    }
+}
+
+// 随机接口的类型过滤 SQL 片段，复现 matchesFileType(fileType, name, wanted) 的语义：
+// 明确的非通用 MIME 按 MIME 子串匹配；MIME 缺失/通用时按扩展名推断的 MIME 子串匹配。
+// wanted 含 '' 表示关闭类型过滤（返回 null = 不加条件）；返回 { clause, params }。
+function buildMatchesFileTypeClause(wantedTypes) {
+    const wantedArr = Array.isArray(wantedTypes) ? wantedTypes : [];
+    if (wantedArr.some(w => String(w) === '')) return null;
+    const wanted = wantedArr.map(w => String(w).toLowerCase()).filter(Boolean);
+    if (wanted.length === 0) return null;
+    const escLike = s => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const patterns = wanted.map(w => '%' + escLike(w) + '%');
+    const realMime = `(file_type IS NOT NULL AND TRIM(file_type) != '' AND LOWER(file_type) NOT IN (${GENERIC_MIME_LIST}))`;
+    const genericMime = `(file_type IS NULL OR TRIM(file_type) = '' OR LOWER(file_type) IN (${GENERIC_MIME_LIST}))`;
+    const mimeLikes = patterns.map(() => `LOWER(file_type) LIKE ? ESCAPE '\\'`).join(' OR ');
+    const inferredLikes = patterns.map(() => `${INFERRED_MIME_CASE} LIKE ? ESCAPE '\\'`).join(' OR ');
+    return {
+        clause: `((${realMime} AND (${mimeLikes})) OR (${genericMime} AND (${inferredLikes})))`,
+        params: [...patterns, ...patterns]
+    };
+}
+
+// 随机接口的方向过滤 SQL 片段，复现旧 JS 的宽高比判定（SQUARE_THRESHOLD 0.1）：
+// 横图 ratio > 1.1，竖图 ratio < 0.9，方图 0.9 <= ratio <= 1.1；无尺寸信息的行排除。
+// 用乘法避免除零；orientation 为空或无效值时返回 ''（不过滤）。
+function buildOrientationClause(orientation) {
+    const w = "CAST(json_extract(metadata, '$.Width') AS REAL)";
+    const h = "CAST(json_extract(metadata, '$.Height') AS REAL)";
+    const hasDims = `(${w} IS NOT NULL AND ${w} > 0 AND ${h} IS NOT NULL AND ${h} > 0)`;
+    switch (orientation) {
+        case 'landscape': return `${hasDims} AND ${w} > 1.1 * ${h}`;
+        case 'portrait': return `${hasDims} AND ${w} < 0.9 * ${h}`;
+        case 'square': return `${hasDims} AND ${w} >= 0.9 * ${h} AND ${w} <= 1.1 * ${h}`;
+        default: return '';
+    }
+}
+
+/**
+ * 直接用 D1 SQL 查公开浏览文件列表（供 /api/public/list），不全量解析索引。
+ * 分页、搜索、文件类型过滤全部下推到 SQL，只解析返回的当页行。
+ * 语义与旧 readIndex + JS 过滤路对齐：
+ * - 只含 TimeStamp 的文件、按 TimeStamp 倒序、id 升序作并列决胜；
+ * - accessStatus='normal'（ListType/Label 的屏蔽判定与 listFilesFromD1 一致）；
+ * - 搜索只匹配 id 子串（不含 FileName，与旧 file.id.includes 一致）；
+ * - 类型按扩展名判定（与旧 handler 的 imageExts/videoExts/audioExts 一致，
+ *   ogg 同时算 video 和 audio，other = 不属于三类）；
+ * - totalCount 是目录前缀下的递归计数（不过滤 search/type，与旧 readIndex 的
+ *   totalCount 一致，即使 recursive=false 也是递归计数）；
+ * - filteredTotalCount 是 search/type 过滤后的计数（分页集上的计数）。
+ * 仅 D1 可用；非 D1 返回 success:false，调用方回退到 readIndex + 缓存旧路。
+ */
+export async function listPublicFilesFromD1(context, options = {}) {
+    const { env } = context;
+    const db = getDatabase(env);
+    if (!db || typeof db.queryAll !== 'function' || typeof db.queryFirst !== 'function') {
+        return { success: false, error: 'D1 not available' };
+    }
+    try {
+        const {
+            directory = '', includeSubdirFiles = false, search = '', fileType = '',
+            start = 0, count = 50
+        } = options;
+        const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
+        const escLike = s => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+        // “正常”= 未屏蔽。直接写正向条件，不能写 NOT (blocked)：SQL 三值逻辑下
+        // list_type/label 为 NULL 的行会让整个表达式为 NULL 而被排除。
+        const normalAccess = `(list_type IS NULL OR list_type != 'Block') AND (label IS NULL OR label != 'adult' OR list_type = 'White')`;
+        const baseWhere = `timestamp IS NOT NULL AND ${normalAccess}`;
+        const mainDir = dirPrefix === '' ? '' : ` AND directory LIKE ? ESCAPE '\\'`;
+        const mainParams = dirPrefix === '' ? [] : [escLike(dirPrefix) + '%'];
+        const directDir = dirPrefix === '' ? ' AND directory IS NULL' : ' AND directory = ?';
+        const directParams = dirPrefix === '' ? [] : [dirPrefix];
+        const searchClause = search ? ` AND LOWER(id) LIKE ? ESCAPE '\\'` : '';
+        const searchParams = search ? ['%' + escLike(String(search).toLowerCase()) + '%'] : [];
+        const typeClause = buildPublicTypeClause(fileType);
+        const typeSql = typeClause ? ` AND ${typeClause}` : '';
+
+        const totalRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c FROM files WHERE ${baseWhere}${mainDir}`, mainParams);
+        const totalCount = Number(totalRow?.c || 0);
+
+        // 分页集：不含子目录时只取直接文件；含子目录时取主集
+        const pageDir = includeSubdirFiles ? mainDir : directDir;
+        const pageDirParams = includeSubdirFiles ? mainParams : directParams;
+        const pageWhere = `${baseWhere}${pageDir}${searchClause}${typeSql}`;
+        const pageParams = [...pageDirParams, ...searchParams];
+        const filteredRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c FROM files WHERE ${pageWhere}`, pageParams);
+        const filteredTotalCount = Number(filteredRow?.c || 0);
+
+        const startIndex = Math.max(0, start);
+        let pageRows;
+        if (count === -1) {
+            pageRows = await db.queryAll(
+                `SELECT id, metadata FROM files WHERE ${pageWhere} ORDER BY timestamp DESC, id ASC`, pageParams);
+        } else {
+            pageRows = await db.queryAll(
+                `SELECT id, metadata FROM files WHERE ${pageWhere} ORDER BY timestamp DESC, id ASC LIMIT ? OFFSET ?`,
+                [...pageParams, Math.max(1, count), startIndex]);
+        }
+        const files = pageRows.map(row => ({ id: row.id, metadata: JSON.parse(row.metadata || '{}') }));
+
+        const directRow = await db.queryFirst(
+            `SELECT COUNT(*) AS c FROM files WHERE ${baseWhere}${directDir}`, directParams);
+        const directFileCount = Number(directRow?.c || 0);
+
+        // 直接子目录：与 listFilesFromD1 同款取法（accessStatus 过滤后的集合里取第一级）
+        const dirsClause = dirPrefix === ''
+            ? 'directory IS NOT NULL'
+            : "directory LIKE ? ESCAPE '\\' AND directory != ?";
+        const dirsVals = dirPrefix === '' ? [] : [escLike(dirPrefix) + '%', dirPrefix];
+        const dirRows = await db.queryAll(
+            `SELECT DISTINCT directory AS d FROM files WHERE ${baseWhere} AND ${dirsClause}`,
+            [...dirsVals]);
+        const directories = new Set();
+        for (const r of dirRows) {
+            const d = r.d;
+            if (!d || !d.startsWith(dirPrefix)) continue;
+            const rel = d.substring(dirPrefix.length);
+            const i = rel.indexOf('/');
+            if (i !== -1) directories.add(dirPrefix + rel.substring(0, i));
+        }
+
+        return {
+            files,
+            directories: Array.from(directories),
+            totalCount,
+            filteredTotalCount,
+            directFileCount,
+            directFolderCount: directories.size,
+            indexLastUpdated: Date.now(),
+            returnedCount: files.length,
+            success: true
+        };
+    } catch (error) {
+        console.error('Error listing public files from D1:', error);
+        return {
+            files: [],
+            directories: [],
+            totalCount: 0,
+            filteredTotalCount: 0,
+            indexLastUpdated: Date.now(),
+            returnedCount: 0,
+            success: false,
+            error: error.message
+        };
+    }
+}
+
+/**
+ * 直接用 D1 SQL 随机取一个文件（供 /random），不全量取回再挑。
+ * 用 ORDER BY RANDOM() LIMIT 1 在 D1 里随机，只返回一行；类型与方向过滤
+ * 都在 SQL 里做（复现 matchesFileType + 宽高比判定）。
+ * 语义与旧 readIndex + JS 过滤路对齐：只含 TimeStamp 的文件、
+ * accessStatus='normal'、目录递归前缀匹配。
+ * 返回 { success, file }：file 为 { name, FileType, Width, Height }，无匹配时为 null。
+ * success:false 表示 D1 不可用/查询出错，调用方回退到 readIndex + 缓存旧路；
+ * success:true + file:null 表示查询成功但无匹配文件（调用方不要回退旧路，
+ * 否则会在 D1 明明可用时又去全量解析索引）。
+ */
+export async function getRandomFileFromD1(context, options = {}) {
+    const { env } = context;
+    const db = getDatabase(env);
+    if (!db || typeof db.queryAll !== 'function') {
+        return { success: false, file: null, error: 'D1 not available' };
+    }
+    try {
+        const { directory = '', fileType = ['image'], orientation = '' } = options;
+        const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
+        const escLike = s => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+        // “正常”= 未屏蔽。直接写正向条件，不能写 NOT (blocked)：SQL 三值逻辑下
+        // list_type/label 为 NULL 的行会让整个表达式为 NULL 而被排除。
+        const normalAccess = `(list_type IS NULL OR list_type != 'Block') AND (label IS NULL OR label != 'adult' OR list_type = 'White')`;
+        const whereParts = [`timestamp IS NOT NULL`, normalAccess];
+        const params = [];
+        if (dirPrefix !== '') {
+            whereParts.push("directory LIKE ? ESCAPE '\\'");
+            params.push(escLike(dirPrefix) + '%');
+        }
+        const typeClause = buildMatchesFileTypeClause(fileType);
+        if (typeClause) {
+            whereParts.push(typeClause.clause);
+            params.push(...typeClause.params);
+        }
+        const orientClause = buildOrientationClause(orientation);
+        if (orientClause) whereParts.push(orientClause);
+
+        const rows = await db.queryAll(
+            `SELECT id, metadata FROM files WHERE ${whereParts.join(' AND ')} ORDER BY RANDOM() LIMIT 1`,
+            params);
+        if (!rows || rows.length === 0) {
+            return { success: true, file: null };
+        }
+        const md = JSON.parse(rows[0].metadata || '{}');
+        return {
+            success: true,
+            file: { name: rows[0].id, FileType: md.FileType, Width: md.Width, Height: md.Height }
+        };
+    } catch (error) {
+        console.error('Error getting random file from D1:', error);
+        return { success: false, file: null, error: error.message };
     }
 }
 

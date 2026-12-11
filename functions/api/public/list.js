@@ -3,7 +3,13 @@
  * 负责按公开浏览配置返回可访问文件和目录列表，并维护列表缓存
  */
 import { fetchOthersConfig } from "../../utils/sysConfig";
-import { readIndex } from '../../utils/indexManager.js';
+import {
+    readIndex,
+    listPublicFilesFromD1,
+    PUBLIC_LIST_IMAGE_EXTS,
+    PUBLIC_LIST_VIDEO_EXTS,
+    PUBLIC_LIST_AUDIO_EXTS
+} from '../../utils/indexManager.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -51,15 +57,72 @@ function isAllowedDirectory(dir, allowedDirs) {
     return false;
 }
 
+// 文件类型过滤辅助函数（扩展名表见 indexManager.js，与 SQL 路共用一份）
+const getFileExt = (name) => (name.split('.').pop() || '').toLowerCase();
+const isImageFile = (name) => PUBLIC_LIST_IMAGE_EXTS.includes(getFileExt(name));
+const isVideoFile = (name) => PUBLIC_LIST_VIDEO_EXTS.includes(getFileExt(name));
+const isAudioFile = (name) => PUBLIC_LIST_AUDIO_EXTS.includes(getFileExt(name));
+
+function filterFilesByType(files, fileType) {
+    if (!fileType) return files;
+    return files.filter(file => {
+        const name = file.id;
+        switch (fileType) {
+            case 'image': return isImageFile(name);
+            case 'video': return isVideoFile(name);
+            case 'audio': return isAudioFile(name);
+            case 'other': return !isImageFile(name) && !isVideoFile(name) && !isAudioFile(name);
+            default: return true;
+        }
+    });
+}
+
+function reduceFileMeta(file) {
+    return {
+        id: file.id,
+        metadata: {
+            FileType: file.metadata?.FileType,
+            TimeStamp: file.metadata?.TimeStamp,
+            FileSize: file.metadata?.FileSize,
+        }
+    };
+}
+
 /**
- * 获取公开浏览文件列表（带缓存）
+ * 获取公开浏览文件列表（已过滤+已分页的当页结果）
  * @param {Object} context - 上下文对象
  * @param {URL} url - 请求URL
  * @param {string} dir - 目录
  * @param {boolean} recursive - 是否递归
- * @returns {Promise<Object>} 文件列表和目录列表，包含 fromCache 字段
+ * @param {Object} filters - { search, fileType, start, count }
+ * @returns {Promise<Object>} { files, directories, totalCount, filteredTotalCount, fromCache }
+ * 注意：403 禁用检查在 onRequest 里、在调用本函数之前，所以本函数只在功能启用时运行。
+ * SQL 优先：分页/搜索/类型过滤全部下推到 D1，只解析返回的当页行；D1 不可用时
+ * 回退旧路（缓存整目录列表 + JS 过滤分页），缓存行为与旧版一致。
  */
-async function getPublicFileList(context, url, dir, recursive) {
+async function getPublicFileList(context, url, dir, recursive, filters = {}) {
+    const { search = '', fileType = '', start = 0, count = 50 } = filters;
+
+    // SQL 优先
+    const sqlResult = await listPublicFilesFromD1(context, {
+        directory: dir,
+        includeSubdirFiles: recursive,
+        search,
+        fileType,
+        start,
+        count,
+    });
+    if (sqlResult.success) {
+        return {
+            files: sqlResult.files.map(reduceFileMeta),
+            directories: sqlResult.directories,
+            totalCount: sqlResult.totalCount,
+            filteredTotalCount: sqlResult.filteredTotalCount,
+            fromCache: false,
+        };
+    }
+
+    // 回退：旧路（缓存整目录列表）
     // 构建缓存键（目录格式去掉末尾的/，与清除缓存时的格式一致）
     const cacheDir = dir.replace(/\/$/, '');
     const cacheKey = `${url.origin}/api/publicFileList?dir=${cacheDir}&recursive=${recursive}`;
@@ -67,51 +130,57 @@ async function getPublicFileList(context, url, dir, recursive) {
     // 检查缓存中是否有记录
     const cache = caches.default;
     const cacheRes = await cache.match(cacheKey);
+    let data;
+    let fromCache = false;
     if (cacheRes) {
-        const data = JSON.parse(await cacheRes.text());
-        data.fromCache = true;
-        return data;
-    }
+        data = JSON.parse(await cacheRes.text());
+        fromCache = true;
+    } else {
+        // 读取文件列表
+        const result = await readIndex(context, {
+            directory: dir,
+            start: 0,
+            count: -1,
+            includeSubdirFiles: recursive,
+            accessStatus: 'normal', // 只返回正常可访问的内容
+        });
 
-    // 读取文件列表
-    const result = await readIndex(context, {
-        directory: dir,
-        start: 0,
-        count: -1,
-        includeSubdirFiles: recursive,
-        accessStatus: 'normal', // 只返回正常可访问的内容
-    });
-
-    if (!result.success) {
-        return { files: [], directories: [], totalCount: 0, fromCache: false };
-    }
-
-    // 转换文件格式（只保留必要信息）
-    const files = result.files.map(file => ({
-        id: file.id,
-        metadata: {
-            FileType: file.metadata?.FileType,
-            TimeStamp: file.metadata?.TimeStamp,
-            FileSize: file.metadata?.FileSize,
+        if (!result.success) {
+            return { files: [], directories: [], totalCount: 0, filteredTotalCount: 0, fromCache: false };
         }
-    }));
 
-    const cacheData = {
-        files,
-        directories: result.directories,
-        totalCount: result.totalCount,
+        // 转换文件格式（只保留必要信息）
+        data = {
+            files: result.files.map(reduceFileMeta),
+            directories: result.directories,
+            totalCount: result.totalCount,
+        };
+
+        // 缓存结果，缓存时间为24小时
+        await cache.put(cacheKey, new Response(JSON.stringify(data), {
+            headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "public, max-age=86400",
+            }
+        }));
+    }
+
+    // JS 过滤 + 分页（与旧 handler 逻辑一致）
+    let filteredFiles = data.files;
+    if (search) {
+        filteredFiles = filteredFiles.filter(file => file.id.toLowerCase().includes(search));
+    }
+    filteredFiles = filterFilesByType(filteredFiles, fileType);
+    const filteredTotalCount = filteredFiles.length;
+    const pageFiles = filteredFiles.slice(start, start + count);
+
+    return {
+        files: pageFiles,
+        directories: data.directories,
+        totalCount: data.totalCount,
+        filteredTotalCount,
+        fromCache,
     };
-
-    // 缓存结果，缓存时间为24小时
-    await cache.put(cacheKey, new Response(JSON.stringify(cacheData), {
-        headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=86400",
-        }
-    }));
-
-    cacheData.fromCache = false;
-    return cacheData;
 }
 
 export async function onRequest(context) {
@@ -186,54 +255,16 @@ export async function onRequest(context) {
         const start = parseInt(url.searchParams.get('start'), 10) || 0;
         const count = parseInt(url.searchParams.get('count'), 10) || 50;
 
-        // 获取文件列表（带缓存）
-        const cachedData = await getPublicFileList(context, url, dir, recursive);
+        // 获取文件列表（SQL 优先，分页/搜索/类型过滤已在查询里做完）
+        const cachedData = await getPublicFileList(context, url, dir, recursive, { search, fileType, start, count });
 
         // 过滤子目录，只返回允许的目录
         const filteredDirectories = cachedData.directories.filter(subDir => {
             return isAllowedDirectory(subDir, allowedDirs);
         });
 
-        // 文件类型过滤辅助函数
-        const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif'];
-        const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'mkv', 'avi', '3gp', 'mpeg', 'mpg', 'flv', 'wmv', 'ts', 'rmvb'];
-        const audioExts = ['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'wma', 'ape', 'opus'];
-
-        const getFileExt = (name) => (name.split('.').pop() || '').toLowerCase();
-        const isImageFile = (name) => imageExts.includes(getFileExt(name));
-        const isVideoFile = (name) => videoExts.includes(getFileExt(name));
-        const isAudioFile = (name) => audioExts.includes(getFileExt(name));
-
-        let filteredFiles = cachedData.files;
-
-        // 搜索过滤
-        if (search) {
-            filteredFiles = filteredFiles.filter(file => {
-                return file.id.toLowerCase().includes(search);
-            });
-        }
-
-        // 按文件类型过滤
-        if (fileType) {
-            filteredFiles = filteredFiles.filter(file => {
-                const name = file.id;
-                switch (fileType) {
-                    case 'image': return isImageFile(name);
-                    case 'video': return isVideoFile(name);
-                    case 'audio': return isAudioFile(name);
-                    case 'other': return !isImageFile(name) && !isVideoFile(name) && !isAudioFile(name);
-                    default: return true;
-                }
-            });
-        }
-
-        // 计算过滤后的总数和分页
-        const filteredTotalCount = filteredFiles.length;
-        // 过滤后再分页
-        filteredFiles = filteredFiles.slice(start, start + count);
-
         // 转换文件格式
-        const safeFiles = filteredFiles.map(file => ({
+        const safeFiles = cachedData.files.map(file => ({
             name: file.id,
             metadata: file.metadata
         }));
@@ -241,7 +272,7 @@ export async function onRequest(context) {
         return new Response(JSON.stringify({
             files: safeFiles,
             directories: filteredDirectories,
-            totalCount: (search || fileType) ? filteredTotalCount : cachedData.totalCount,
+            totalCount: (search || fileType) ? cachedData.filteredTotalCount : cachedData.totalCount,
             returnedCount: safeFiles.length,
             allowedDirs: allowedDirs, // 返回允许的目录列表供前端使用
             fromCache: cachedData.fromCache,
