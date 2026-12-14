@@ -2819,43 +2819,77 @@ export async function getIndexStorageStats(context) {
 
 
 
+// 把一个目录路径逐级加入集合（确保父目录也被包含），与旧 getDirectoryTree 语义一致
+function addDirectoryPath(directorySet, dirPath) {
+    if (!dirPath) return;
+    const normalizedDir = dirPath.endsWith('/') ? dirPath : dirPath + '/';
+    const parts = normalizedDir.split('/').filter(part => part !== '');
+    let currentPath = '';
+    for (const part of parts) {
+        currentPath = currentPath + part + '/';
+        directorySet.add(currentPath);
+    }
+}
+
+/**
+ * 直接用 D1 SQL 取目录树（供 /api/directoryTree 用，避免全量解析索引）。
+ * 旧路每次调用先 mergeOperationsToIndex（内部先全量 getIndex 解析约 10MB
+ * 索引，即使没有挂起操作也不例外），再 getIndex 解析第二遍，免费版 10ms
+ * CPU 必超。SQL 路只取去重后的 directory 列，行数与目录数同量级。
+ * 语义对齐：只算 timestamp IS NOT NULL 的行（与索引重建跳过无 TimeStamp
+ * 的行一致）；directory 列为空但 id 带路径的行按旧路 extractDirectory(id)
+ * 兜底。文件行在上传时就写入 D1，所以不需要先合并挂起操作，新目录立即可见。
+ * 仅 D1 可用；非 D1 返回 success:false，调用方回退到旧路。
+ */
+export async function getDirectoryTreeFromD1(context) {
+    try {
+        const { env } = context;
+        const db = getDatabase(env);
+        if (!db || typeof db.queryAll !== 'function') {
+            return { success: false, error: 'D1 not available' };
+        }
+        const dirRows = await db.queryAll(
+            "SELECT DISTINCT directory AS d FROM files " +
+            "WHERE timestamp IS NOT NULL AND directory IS NOT NULL AND directory != ''");
+        const directorySet = new Set();
+        for (const row of dirRows) {
+            addDirectoryPath(directorySet, row.d);
+        }
+        // Directory 元数据缺失但 id 本身带目录的行（旧路 extractDirectory 兜底）
+        const orphanRows = await db.queryAll(
+            "SELECT id FROM files WHERE timestamp IS NOT NULL " +
+            "AND (directory IS NULL OR directory = '') AND id LIKE '%/%'");
+        for (const row of orphanRows) {
+            addDirectoryPath(directorySet, extractDirectory(row.id));
+        }
+        return { success: true, tree: buildTree(Array.from(directorySet)) };
+    } catch (error) {
+        console.error('Error getting directory tree from D1:', error);
+        return { success: false, error: error.message };
+    }
+}
+
 /**
  * 从索引中提取目录树结构
  * @param {Object} context - 上下文对象
  * @returns {Object} 树形结构 { name, path, children }
  */
 export async function getDirectoryTree(context) {
-    // 1. 合并挂起操作
-    await mergeOperationsToIndex(context);
-
-    // 2. 获取索引
-    const index = await getIndex(context);
-
-    // 3. 提取所有目录路径
-    const directorySet = new Set();
-
-    if (index.files && index.files.length > 0) {
-        for (const file of index.files) {
-            // 获取文件的目录路径
-            const dirPath = file.metadata?.Directory || extractDirectory(file.id);
-
-            if (dirPath) {
-                // 规范化路径：确保以 / 结尾
-                const normalizedDir = dirPath.endsWith('/') ? dirPath : dirPath + '/';
-
-                // 将路径按 / 分割，逐级添加到目录集合中（确保父目录也被包含）
-                const parts = normalizedDir.split('/').filter(part => part !== '');
-                let currentPath = '';
-
-                for (const part of parts) {
-                    currentPath = currentPath + part + '/';
-                    directorySet.add(currentPath);
-                }
-            }
-        }
+    // SQL 优先：只取去重目录列，不解析整个索引；D1 不可用时回退旧路
+    const fromD1 = await getDirectoryTreeFromD1(context);
+    if (fromD1.success) {
+        return fromD1.tree;
     }
 
-    // 4. 构建树形结构
-    const directories = Array.from(directorySet);
-    return buildTree(directories);
+    // 回退旧路：合并挂起操作后全量读索引
+    await mergeOperationsToIndex(context);
+    const index = await getIndex(context);
+
+    const directorySet = new Set();
+    if (index.files && index.files.length > 0) {
+        for (const file of index.files) {
+            addDirectoryPath(directorySet, file.metadata?.Directory || extractDirectory(file.id));
+        }
+    }
+    return buildTree(Array.from(directorySet));
 }
