@@ -307,10 +307,12 @@ function getFileCacheControl(context) {
     return capCacheControl(context.fileAccess?.cacheControl, context.fileExpiresAt);
 }
 
+// 分片文件与普通文件使用相同的缓存策略：公开文件允许 CDN 缓存，
+// 否则每次查看都要在 Function 里流式转发几十 MB，CPU 必然超限。
+// 管理员预览仍为 private（returnWithCheck 设置），带有效期文件仍被
+// capCacheControl 封顶为 private；删除/拉黑/改名时会主动清缓存。
 function getChunkedFileCacheControl(context) {
-    return getFileCacheControl(context) === FILE_CACHE_CONTROL.NO_STORE
-        ? FILE_CACHE_CONTROL.NO_STORE
-        : capCacheControl(FILE_CACHE_CONTROL.PRIVATE, context.fileExpiresAt);
+    return getFileCacheControl(context) || FILE_CACHE_CONTROL.PUBLIC;
 }
 
 
@@ -456,7 +458,7 @@ async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fi
                 headers,
             });
         } else {
-            headers.set('Cache-Control', getChunkedFileCacheControl(context)); // CDN 不缓存完整文件，避免 CDN 不支持 Range 请求
+            headers.set('Cache-Control', getChunkedFileCacheControl(context)); // 公开分片文件允许 CDN 缓存完整文件，Range 请求由 CDN 从缓存切分
 
             return new Response(stream, {
                 status: 200,
