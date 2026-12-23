@@ -329,6 +329,7 @@ export async function mergeOperationsToIndex(context, options = {}) {
             console.log('No pending operations to merge');
             return {
                 success: true,
+                index: currentIndex,
                 processedOperations: 0,
                 message: 'No pending operations'
             };
@@ -339,7 +340,6 @@ export async function mergeOperationsToIndex(context, options = {}) {
         // 按时间戳排序操作，确保按正确顺序应用
         operations.sort((a, b) => a.timestamp - b.timestamp);
 
-        // 创建索引的副本进行操作
         const workingIndex = currentIndex;
         let operationsProcessed = 0;
         let addedCount = 0;
@@ -457,7 +457,7 @@ export async function mergeOperationsToIndex(context, options = {}) {
         };
 
         console.log('Operations merge completed:', result);
-        return result;
+        return { ...result, index: workingIndex };
 
     } catch (error) {
         console.error('Error merging operations:', error);
@@ -466,6 +466,27 @@ export async function mergeOperationsToIndex(context, options = {}) {
             error: error.message
         };
     }
+}
+
+// 管理端在索引尚未就绪时按目录读取文件记录，沿用索引查询的筛选和分页规则。
+async function loadDirectoryRecords(env, prefix) {
+    const db = getDatabase(env);
+    const files = [];
+    let cursor;
+    do {
+        const page = await db.list({ prefix, cursor, limit: KV_LIST_LIMIT });
+        if ((page.list_complete === false && !page.cursor) || (page.cursor && page.cursor === cursor)) {
+            throw new Error('Incomplete file listing');
+        }
+        for (const { name, metadata } of page.keys) {
+            if (name.startsWith('manage@') || name.startsWith('chunk_') || !metadata?.TimeStamp) {
+                continue;
+            }
+            files.push({ id: name, metadata });
+        }
+        cursor = page.cursor;
+    } while (cursor);
+    return files;
 }
 
 /**
@@ -485,6 +506,7 @@ export async function mergeOperationsToIndex(context, options = {}) {
  * @param {Array<string>} options.includeTags - 必须包含的标签数组
  * @param {Array<string>} options.excludeTags - 必须排除的标签数组
  * @param {boolean} options.countOnly - 仅返回总数
+ * @param {boolean} options.fallbackToDatabase - 索引不可用时直接读取文件记录
  * @param {boolean} options.includeSubdirFiles - 是否包含子目录下的文件
  */
 export async function readIndex(context, options = {}) {
@@ -520,15 +542,19 @@ export async function readIndex(context, options = {}) {
         // 注意：这里不再自动合并挂起的操作。合并要全量加载并重写整个索引
         // （16k 文件时 JSON 解析就要 30ms+），远超免费版 10ms CPU 上限，
         // 放在每次读列表里会让所有列表请求都超限。合并只走显式操作
-        //（管理端 merge-operations / 重建索引），读列表直接用现有索引。
-
-        // 获取当前索引
+        //（管理端 merge-operations / 重建索引），读列表直接用现有索引；
+        // 索引不可用且允许时，回退到直接读取文件记录。
         const index = await getIndex(context);
-        if (!index.success) {
+        const indexed = !!index?.success;
+        let filteredFiles;
+        if (indexed) {
+            filteredFiles = index.files;
+        } else if (options.fallbackToDatabase) {
+            filteredFiles = await loadDirectoryRecords(context.env, dirPrefix);
+        } else {
             throw new Error('Failed to get index');
         }
-
-        let filteredFiles = index.files;
+        const indexLastUpdated = indexed ? index.lastUpdated : Date.now();
 
         // 目录过滤
         if (directory) {
@@ -677,9 +703,14 @@ export async function readIndex(context, options = {}) {
         // 如果只需要总数
         if (countOnly) {
             return {
+                success: true,
                 totalCount: filteredFiles.length,
-                indexLastUpdated: index.lastUpdated
+                indexLastUpdated
             };
+        }
+
+        if (!indexed) {
+            filteredFiles.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
         }
 
         // 分页处理
@@ -728,7 +759,8 @@ export async function readIndex(context, options = {}) {
             totalCount: totalCount,
             directFileCount: directFileCount,
             directFolderCount: directFolderCount,
-            indexLastUpdated: index.lastUpdated,
+            indexLastUpdated,
+            isIndexedResponse: indexed,
             returnedCount: resultFiles.length,
             success: true
         };
@@ -1991,57 +2023,33 @@ async function getAllPendingOperations(context, lastOperationId = null) {
     const { env } = context;
     const db = getDatabase(env);
 
-    const operations = [];
+    const limit = 30;
+    // 多取一条判断是否需要续批，D1 直接返回操作内容。
+    if (typeof db.listIndexOperations === 'function' && typeof db.deleteIndexOperations === 'function') {
+        const rows = await db.listIndexOperations({ limit: limit + 1 });
+        return { operations: rows.slice(0, limit), isAll: rows.length <= limit };
+    }
 
-    let cursor = null;
-    const MAX_OPERATION_COUNT = 30; // 单次获取的最大操作数量
-    let isALL = true; // 是否获取了所有操作
-    let operationCount = 0;
-
-    try {
-        while (true) {
-            const response = await db.list({
-                prefix: OPERATION_KEY_PREFIX,
-                limit: KV_LIST_LIMIT,
-                cursor: cursor
-            });
-            
-            for (const item of response.keys) {
-                // 如果指定了lastOperationId，跳过已处理的操作
-                if (lastOperationId && item.name <= OPERATION_KEY_PREFIX + lastOperationId) {
-                    continue;
-                }
-                
-                if (operationCount >= MAX_OPERATION_COUNT) {
-                    isALL = false; // 达到最大操作数量，停止获取
-                    break;
-                }
-
-                try {
-                    const operationData = await db.get(item.name);
-                    if (operationData) {
-                        const operation = JSON.parse(operationData);
-                        operation.id = item.name.substring(OPERATION_KEY_PREFIX.length);
-                        operations.push(operation);
-                        operationCount++;
-                    }
-                } catch (error) {
-                    isALL = false;
-                    console.warn(`Failed to parse operation ${item.name}:`, error);
-                }
-            }
-            
-            cursor = response.cursor;
-            if (!cursor || operationCount >= MAX_OPERATION_COUNT) break;
+    const keys = [];
+    let cursor;
+    do {
+        const page = await db.list({ prefix: OPERATION_KEY_PREFIX, limit: limit + 1, cursor });
+        for (const { name } of page.keys) {
+            if (lastOperationId && name <= OPERATION_KEY_PREFIX + lastOperationId) continue;
+            keys.push(name);
+            if (keys.length > limit) break;
         }
-    } catch (error) {
-        console.error('Error getting pending operations:', error);
-    }
-    
-    return {
-        operations,
-        isAll: isALL,
-    }
+        cursor = page.cursor;
+    } while (cursor && keys.length <= limit);
+
+    // 保持列举顺序。读取失败时由查询接口回退到文件记录，不能跳过失败项推进索引。
+    const reads = keys.slice(0, limit).map(key => async () => {
+        const value = await db.get(key);
+        if (!value) throw new Error('Pending index operation unavailable');
+        return { ...JSON.parse(value), id: key.slice(OPERATION_KEY_PREFIX.length) };
+    });
+    const operations = await promiseLimit(reads, 5);
+    return { operations, isAll: keys.length <= limit };
 }
 
 /**
@@ -2174,35 +2182,24 @@ function applyBatchRemoveOperation(index, data) {
  * @param {Object} data - 操作数据
  */
 function applyBatchMoveOperation(index, data) {
-    const { operations } = data;
-    let movedCount = 0;
-    
-    // 创建现有文件ID的映射以提高查找效率
-    const existingFilesMap = new Map();
-    index.files.forEach((file, idx) => {
-        existingFilesMap.set(file.id, idx);
-    });
-    
-    for (const operation of operations) {
-        const { originalFileId, newFileId, metadata } = operation;
-        
-        const originalIndex = existingFilesMap.get(originalFileId);
-        if (originalIndex !== undefined) {
-            // 更新映射
-            existingFilesMap.delete(originalFileId);
-            existingFilesMap.set(newFileId, originalIndex);
-            
-            // 更新文件信息
-            index.files[originalIndex] = {
-                id: newFileId,
-                metadata: metadata || index.files[originalIndex].metadata
-            };
-            
-            movedCount++;
+    const moves = new Map(data.operations.map(item => [item.originalFileId, item]));
+    const targets = new Set(data.operations.map(item => item.newFileId));
+    const files = [];
+    for (const file of index.files) {
+        const move = moves.get(file.id);
+        if (move) {
+            files.push({ id: move.newFileId, metadata: move.metadata || file.metadata });
+            moves.delete(file.id);
+        } else if (!targets.has(file.id)) {
+            files.push(file);
         }
     }
-    
-    return movedCount;
+    // 目录操作从数据库取文件，可能包含尚未进入索引的记录。
+    for (const move of moves.values()) {
+        if (move.metadata) insertFileInOrder(files, { id: move.newFileId, metadata: move.metadata });
+    }
+    index.files = files;
+    return data.operations.length;
 }
 
 /**
@@ -2216,6 +2213,10 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
     const db = getDatabase(env);
 
     try {
+        if (operationIds.length && typeof db.deleteIndexOperations === 'function') {
+            await db.deleteIndexOperations(operationIds);
+            return { success: true, deletedCount: operationIds.length, errorCount: 0 };
+        }
         console.log(`Cleaning up ${operationIds.length} processed operations with concurrency ${concurrency}...`);
         
         let deletedCount = 0;
@@ -2247,6 +2248,7 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
 
     } catch (error) {
         console.error('Error cleaning up operations:', error);
+        return { success: false, deletedCount: 0, errorCount: operationIds.length };
     }
 }
 
@@ -2591,15 +2593,14 @@ async function saveChunkedIndex(context, index) {
             chunkSize: chunkSize
         };
         
-        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
-        
-        // 保存各个分块
+        // 分块全部写入后再更新合并进度，写入失败时保留待处理操作。
         const savePromises = chunks.map((chunk, chunkId) => {
             const chunkKey = `${INDEX_KEY}_${chunkId}`;
             return db.put(chunkKey, JSON.stringify(chunk));
         });
         
         await Promise.all(savePromises);
+        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
         
         console.log(`Saved chunked index: ${chunks.length} chunks, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
         return true;
@@ -2652,6 +2653,9 @@ async function loadChunkedIndex(context) {
             }
         });
         
+        if (files.length !== metadata.totalCount) {
+            throw new Error('Incomplete index chunks');
+        }
         const index = {
             files,
             lastUpdated: metadata.lastUpdated,
@@ -2881,9 +2885,9 @@ export async function getDirectoryTree(context) {
         return fromD1.tree;
     }
 
-    // 回退旧路：合并挂起操作后全量读索引
-    await mergeOperationsToIndex(context);
-    const index = await getIndex(context);
+    // 回退旧路：合并挂起操作后读索引（用合并返回的索引，避免再解析一遍）
+    const merged = await mergeOperationsToIndex(context);
+    const index = merged.index ?? await getIndex(context);
 
     const directorySet = new Set();
     if (index.files && index.files.length > 0) {
