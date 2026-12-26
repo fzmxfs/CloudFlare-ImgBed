@@ -1,6 +1,6 @@
 import { fetchOthersConfig } from "../utils/sysConfig";
 import { matchesFileType } from "../utils/mimeTypes";
-import { readIndex, getRandomFileFromD1 } from "../utils/indexManager";
+import { readIndex } from "../utils/indexManager";
 import { detectDevice, resolveOrientation, addClientHintsHeaders } from "./adaptive.js";
 
 // CORS 跨域响应头
@@ -11,19 +11,8 @@ const corsHeaders = {
     'Access-Control-Max-Age': '86400',
 };
 
-let othersConfig = {};
-let allowRandom = false;
-
 export async function onRequest(context) {
-    // Contents of context object
-    const {
-      request, // same as existing Worker API
-      env, // same as existing Worker API
-      params, // if filename includes [id] or [[path]]
-      waitUntil, // same as ctx.waitUntil in existing Worker API
-      next, // used for middleware or to fetch assets
-      data, // arbitrary space for passing data between middlewares
-    } = context;
+    const { request, env } = context;
     const requestUrl = new URL(request.url);
 
     // 处理 OPTIONS 预检请求
@@ -32,12 +21,11 @@ export async function onRequest(context) {
     }
 
     // 读取其他设置
-    othersConfig = await fetchOthersConfig(env);
-    allowRandom = othersConfig.randomImageAPI.enabled;
-    const allowedDir = othersConfig.randomImageAPI.allowedDir;
+    const { randomImageAPI } = await fetchOthersConfig(env);
+    const { enabled, allowedDir } = randomImageAPI;
 
     // 检查是否启用了随机图功能
-    if (allowRandom != true) {
+    if (enabled != true) {
         return new Response(JSON.stringify({ error: "Random is disabled" }), { status: 403, headers: corsHeaders });
     }
 
@@ -90,8 +78,45 @@ export async function onRequest(context) {
         return new Response(JSON.stringify({ error: "Directory not allowed" }), { status: 403, headers: corsHeaders });
     }
 
-    // 随机取一个文件：SQL 优先（ORDER BY RANDOM() LIMIT 1），D1 不可用时回退旧路
-    const randomKey = await getRandomFile(context, requestUrl, dir, fileType, orientation, isAutoMode);
+    let allRecords = await getRandomFileList(context, requestUrl, dir);
+    if (!allRecords) {
+        return Response.json({ error: 'File list unavailable' }, {
+            status: 503, headers: { ...corsHeaders, 'Cache-Control': 'no-store' }
+        });
+    }
+
+    // 筛选出符合fileType要求的记录。FileType 缺失或为通用类型时按扩展名兜底，
+    // 兼容历史上被记成 application/octet-stream 的图片。
+    allRecords = allRecords.filter(item => matchesFileType(item.FileType, item.name, fileType));
+
+    // 保存过滤前的记录，用于自适应模式降级
+    const allRecordsBeforeOrientationFilter = allRecords;
+
+    // 根据图片方向筛选
+    if (orientation && allRecords.length > 0) {
+        const SQUARE_THRESHOLD = 0.1; // 宽高比差异小于10%视为方图
+        allRecords = allRecords.filter(item => {
+            // 如果没有尺寸信息，跳过该记录
+            if (!item.Width || !item.Height) return false;
+
+            const ratio = item.Width / item.Height;
+            switch (orientation) {
+                case 'landscape': // 横图：宽 > 高
+                    return ratio > (1 + SQUARE_THRESHOLD);
+                case 'portrait': // 竖图：高 > 宽
+                    return ratio < (1 - SQUARE_THRESHOLD);
+                case 'square': // 方图：宽 ≈ 高
+                    return ratio >= (1 - SQUARE_THRESHOLD) && ratio <= (1 + SQUARE_THRESHOLD);
+                default:
+                    return true;
+            }
+        });
+    }
+
+    // 自适应模式降级：过滤后无匹配图片时，降级到全部图片
+    if (isAutoMode && orientation && allRecords.length === 0) {
+        allRecords = allRecordsBeforeOrientationFilter;
+    }
 
     // 构建响应头：添加 CORS 跨域响应头，自适应模式下添加 Client Hints 协商头
     const responseHeaders = new Headers(corsHeaders);
@@ -99,9 +124,11 @@ export async function onRequest(context) {
         addClientHintsHeaders(responseHeaders);
     }
 
-    if (!randomKey) {
+    if (allRecords.length == 0) {
         return new Response(JSON.stringify({}), { status: 200, headers: responseHeaders });
     } else {
+        const randomIndex = Math.floor(Math.random() * allRecords.length);
+        const randomKey = allRecords[randomIndex];
         const randomPath = '/file/' + randomKey.name;
         let randomUrl = randomPath;
 
@@ -139,93 +166,38 @@ export async function onRequest(context) {
     }
 }
 
-/**
- * 随机取一个文件（SQL 优先，D1 不可用时回退旧路）。
- * 注意：403 禁用检查在 onRequest 里、在调用本函数之前，所以本函数只在功能启用时运行。
- * SQL 路：ORDER BY RANDOM() LIMIT 1 在 D1 里随机，只返回一行，不缓存单次随机结果
- * （缓存随机结果会让 24 小时内所有人拿到同一张图）；D1 查询成功但无匹配时返回 null，
- * 不要回退旧路，否则会在 D1 明明可用时又去全量解析索引。
- * 自适应模式降级：有类型匹配但无方向匹配时，重查一次不过滤方向（与旧路的
- * allRecordsBeforeOrientationFilter 降级一致）。
- * 旧路：缓存整目录列表 + JS 过滤（matchesFileType + 方向）+ 随机挑，缓存行为与旧版一致。
- * @returns {Promise<Object|null>} { name, FileType, Width, Height }，无匹配时 null
- */
-async function getRandomFile(context, url, dir, fileType, orientation, isAutoMode) {
-    // SQL 优先
-    const sqlResult = await getRandomFileFromD1(context, { directory: dir, fileType, orientation });
-    if (sqlResult.success) {
-        if (sqlResult.file) return sqlResult.file;
-        // 有类型匹配但无方向匹配时，自适应模式降级到不过滤方向
-        if (isAutoMode && orientation) {
-            const fallback = await getRandomFileFromD1(context, { directory: dir, fileType, orientation: '' });
-            if (fallback.success && fallback.file) return fallback.file;
-        }
-        return null;
-    }
-
-    // 回退：旧路
+async function getRandomFileList(context, url, dir) {
     // 检查缓存中是否有记录，有则直接返回
     const cache = caches.default;
-    const cacheRes = await cache.match(`${url.origin}/api/randomFileList?dir=${dir}`);
-    let allRecords;
+    const cacheKey = `${url.origin}/api/randomFileList?dir=${encodeURIComponent(dir)}`;
+    const cacheRes = await cache.match(cacheKey);
     if (cacheRes) {
-        allRecords = JSON.parse(await cacheRes.text());
-    } else {
-        let result = await readIndex(context, { directory: dir, count: -1, includeSubdirFiles: true, accessStatus: 'normal' });
-
-        // 仅保留记录的name和metadata中的必要字段
-        allRecords = result.files?.map(item => {
-            return {
-                name: item.id,
-                FileType: item.metadata?.FileType,
-                Width: item.metadata?.Width,
-                Height: item.metadata?.Height
-            }
-        });
-
-        // 缓存结果，缓存时间为24小时
-        await cache.put(`${url.origin}/api/randomFileList?dir=${dir}`, new Response(JSON.stringify(allRecords), {
-            headers: {
-                "Content-Type": "application/json",
-            }
-        }), {
-            expirationTtl: 24 * 60 * 60
-        });
+        return JSON.parse(await cacheRes.text());
     }
 
-    // 筛选出符合fileType要求的记录。FileType 缺失或为通用类型时按扩展名兜底，
-    // 兼容历史上被记成 application/octet-stream 的图片。
-    allRecords = allRecords.filter(item => matchesFileType(item.FileType, item.name, fileType));
+    const result = await readIndex(context, {
+        directory: dir, count: -1, includeSubdirFiles: true, accessStatus: 'normal', projection: 'random'
+    });
+    if (!result.success) return null;
 
-    // 保存过滤前的记录，用于自适应模式降级
-    const allRecordsBeforeOrientationFilter = allRecords;
+    // 仅保留记录的name和metadata中的必要字段
+    const allRecords = result.files.map(item => {
+        return {
+            name: item.id,
+            FileType: item.metadata?.FileType,
+            Width: item.metadata?.Width,
+            Height: item.metadata?.Height
+        }
+    });
 
-    // 根据图片方向筛选
-    if (orientation && allRecords.length > 0) {
-        const SQUARE_THRESHOLD = 0.1; // 宽高比差异小于10%视为方图
-        allRecords = allRecords.filter(item => {
-            // 如果没有尺寸信息，跳过该记录
-            if (!item.Width || !item.Height) return false;
-
-            const ratio = item.Width / item.Height;
-            switch (orientation) {
-                case 'landscape': // 横图：宽 > 高
-                    return ratio > (1 + SQUARE_THRESHOLD);
-                case 'portrait': // 竖图：高 > 宽
-                    return ratio < (1 - SQUARE_THRESHOLD);
-                case 'square': // 方图：宽 ≈ 高
-                    return ratio >= (1 - SQUARE_THRESHOLD) && ratio <= (1 + SQUARE_THRESHOLD);
-                default:
-                    return true;
-            }
-        });
-    }
-
-    // 自适应模式降级：过滤后无匹配图片时，降级到全部图片
-    if (isAutoMode && orientation && allRecords.length === 0) {
-        allRecords = allRecordsBeforeOrientationFilter;
-    }
-
-    if (allRecords.length === 0) return null;
-    return allRecords[Math.floor(Math.random() * allRecords.length)];
+    // 缓存结果，缓存时间为24小时
+    await cache.put(cacheKey, new Response(JSON.stringify(allRecords), {
+        headers: {
+            "Content-Type": "application/json",
+        }
+    }), {
+        expirationTtl: 24 * 60 * 60
+    });
+    
+    return allRecords;
 }

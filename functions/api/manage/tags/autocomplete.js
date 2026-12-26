@@ -1,4 +1,4 @@
-import { readIndex, listDistinctTagsFromD1 } from "../../../utils/indexManager.js";
+import { readIndex } from "../../../utils/indexManager.js";
 import { filterTagsByPrefix } from "../../../utils/tagHelpers.js";
 
 /**
@@ -39,44 +39,34 @@ export async function onRequest(context) {
             });
         }
 
-        // 优先 SQL 直查去重标签，避免全量解析索引
-        let tagsArray = [];
-        const tagResult = await listDistinctTagsFromD1(context);
-        if (tagResult.success) {
-            tagsArray = tagResult.tags;
-        } else {
-            // 回退到索引（只读前 1000 个文件）
-            const result = await readIndex(context, {
-                start: 0,
-                count: 1000,
-                includeSubdirFiles: true
-            });
+        // Suggestions come from the most recent 1000 files.
+        const result = await readIndex(context, {
+            start: 0,
+            count: 1000,
+            projection: 'tags',
+            includeSubdirFiles: true
+        });
 
-            if (!result.success) {
-                return new Response(JSON.stringify({
-                    error: 'Failed to read index',
-                    message: 'Index not available'
-                }), {
-                    status: 500,
-                    headers: { 'Content-Type': 'application/json' }
+        if (!result.success) {
+            return Response.json({ error: 'File list unavailable' }, {
+                status: 503, headers: { 'Cache-Control': 'no-store' }
+            });
+        }
+
+        // Extract unique tags from files
+        const allTags = new Set();
+        for (const file of result.files) {
+            if (file.metadata && Array.isArray(file.metadata.Tags)) {
+                file.metadata.Tags.forEach(tag => {
+                    if (tag && typeof tag === 'string') {
+                        allTags.add(tag.toLowerCase().trim());
+                    }
                 });
             }
-
-            // Extract unique tags from files
-            const allTags = new Set();
-            for (const file of result.files) {
-                if (file.metadata && Array.isArray(file.metadata.Tags)) {
-                    file.metadata.Tags.forEach(tag => {
-                        if (tag && typeof tag === 'string') {
-                            allTags.add(tag.toLowerCase().trim());
-                        }
-                    });
-                }
-            }
-
-            // Convert to array and sort
-            tagsArray = Array.from(allTags).sort();
         }
+
+        // Convert to array and sort
+        const tagsArray = Array.from(allTags).sort();
 
         // Filter by prefix
         const filteredTags = prefix
