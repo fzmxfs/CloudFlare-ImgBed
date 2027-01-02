@@ -4,13 +4,12 @@
  * 
  * 环境变量：
  *   WORKER_NAME      - Worker 名称（默认 cloudflare-imgbed）
- *   D1_DATABASE_ID   - D1 数据库 ID
+ *   D1_DATABASE_ID   - 指定 D1 数据库 ID。使用 --prepare-database 且未指定 D1 或 KV 时自动创建或复用 D1
  *   KV_NAMESPACE_ID  - KV 命名空间 ID
  *   R2_BUCKET_NAME   - R2 存储桶名称
  *   WORKER_VARS      - JSON 对象，值可直接填写或使用 { value, type: 'text' | 'secret' }
  *                     type 默认 text；secret 单独生成文件供部署后批量上传
  *   WRANGLER_CONFIG - 可选，追加 Wrangler 配置的 JSON 对象
- *   MAINTENANCE_CRON - 可选，定时清理到期文件并合并 KV 索引
  */
 
 import { appendFileSync, writeFileSync } from 'fs';
@@ -59,9 +58,8 @@ function serializeConfig(config, path = []) {
     return { fields, tables };
 }
 
-let customConfig = { fields: '', tables: '' };
+let config = {};
 if (env.WRANGLER_CONFIG) {
-    let config;
     try {
         config = JSON.parse(env.WRANGLER_CONFIG);
     } catch {
@@ -72,13 +70,12 @@ if (env.WRANGLER_CONFIG) {
         console.error('Error: WRANGLER_CONFIG must be a JSON object.');
         process.exit(1);
     }
-    try {
-        customConfig = serializeConfig(config);
-    } catch (error) {
-        console.error(`Error: ${error.message}`);
-        process.exit(1);
-    }
 }
+if (!Object.hasOwn(config, 'cache')) config.cache = { enabled: true };
+if (typeof config.cache?.enabled !== 'boolean') {
+    throw new Error('WRANGLER_CONFIG cache.enabled must be a boolean.');
+}
+const customConfig = serializeConfig(config);
 
 // 先验证全部配置，避免错误的 secret 配置被降级成普通变量或被静默跳过。
 const textVars = Object.create(null);
@@ -97,6 +94,9 @@ if (env.WORKER_VARS) {
         process.exit(1);
     }
     for (const [key, entry] of Object.entries(vars)) {
+        if (key === 'WORKERS_CACHE_ENABLED') {
+            throw new Error('Use WRANGLER_CONFIG cache.enabled to configure Workers Cache.');
+        }
         let type = 'text';
         let value = entry;
         if (entry !== null && typeof entry === 'object') {
@@ -119,14 +119,19 @@ if (env.WORKER_VARS) {
     }
 }
 
-// 沿用已有的清理计划。两个机密同时配置时只生成一个触发器。
-const maintenanceCron = env.MAINTENANCE_CRON?.trim() || env.EXPIRY_CLEANUP_CRON?.trim();
-if (maintenanceCron && !/^[0-9A-Za-z*\/,#?-]+(\s+[0-9A-Za-z*\/,#?-]+){4}$/.test(maintenanceCron)) {
-    console.error('Error: MAINTENANCE_CRON must be a 5-field cron expression, for example "*/30 * * * *".');
-    process.exit(1);
+// 先验证用户配置，再按需操作远端数据库。仅生成本地配置时不访问 Cloudflare。
+let databaseId = env.D1_DATABASE_ID;
+let databaseName = 'img_d1';
+if (process.argv.includes('--prepare-database')) {
+    const { prepareWorkerDatabase } = await import('./prepare-database.js');
+    const database = await prepareWorkerDatabase(env);
+    if (database) {
+        databaseId = database.id;
+        databaseName = database.name || databaseName;
+    }
 }
 
-let toml = `name = "${name}"
+let toml = `name = ${tomlString(name)}
 main = "index.js"
 compatibility_date = "2024-08-21"
 compatibility_flags = ["global_fetch_strictly_public"]
@@ -142,12 +147,12 @@ binding = "IMAGES"
 `;
 
 // D1 数据库
-if (env.D1_DATABASE_ID) {
+if (databaseId) {
     toml += `
 [[d1_databases]]
 binding = "img_d1"
-database_name = "img_d1"
-database_id = "${env.D1_DATABASE_ID}"
+database_name = ${tomlString(databaseName)}
+database_id = ${tomlString(databaseId)}
 `;
 }
 
@@ -169,16 +174,11 @@ bucket_name = "${env.R2_BUCKET_NAME}"
 `;
 }
 
-if (maintenanceCron) {
-    toml += `
-[triggers]
-crons = [${JSON.stringify(maintenanceCron.replace(/\s+/g, ' '))}]
-`;
-}
-
+// 省略 triggers，等部署和密钥上传成功后再单独更新定时计划。
 toml += `
 [vars]
 # Secret 类型的变量在部署后单独上传，不写入此配置。
+WORKERS_CACHE_ENABLED = "${config.cache.enabled}"
 `;
 
 const configWithoutVars = toml;

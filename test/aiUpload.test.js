@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import * as tagHelpers from '../functions/utils/tagHelpers.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { capabilityModelId } from '../functions/utils/ai/config.js';
 import { isExpired } from '../functions/utils/fileExpiryHelpers.js';
 import { HuggingFaceAPI } from '../functions/utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../functions/utils/storage/webdavAPI.js';
+import { readS3Object } from '../functions/utils/storage/s3Client.js';
 
 const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1XQAAAAASUVORK5CYII=', 'base64'));
 const imageUrl = bytes => 'data:image/png;base64,' + Buffer.from(bytes).toString('base64');
@@ -16,6 +18,7 @@ const signal = () => new AbortController().signal;
 async function readerModule(mocks = {}, globals = {}) {
     return loadFunction('functions/utils/ai/uploadImage.js', {
         getDatabase: () => ({}),
+        readS3Object,
         GetObjectCommand: class { constructor(input) { this.input = input; } },
         ...mocks,
     }, globals);
@@ -51,7 +54,7 @@ describe('server-side upload image input', () => {
                 return { send: async (command, options) => {
                     assert.deepEqual(command.input, { Bucket: 'bucket', Key: 'actual/key.png' });
                     assert.equal(options.abortSignal, controller.signal);
-                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length };
+                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length, $metadata: { httpStatusCode: 200 } };
                 }, destroy: () => { destroyed = true; } };
             },
         });
@@ -141,13 +144,13 @@ describe('server-side upload image input', () => {
 });
 
 describe('automatic tagging with server image bytes', () => {
-    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, indexSuccess = true, descriptionModel, tagsEnabled = true, readImage, globals = {} } = {}) {
+    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, descriptionModel, tagsEnabled = true, readImage, globals = {} } = {}) {
         const db = memoryDatabase();
         const meta = metadata();
         await db.put('photo.png', '', { metadata: meta });
         const service = await loadFunction('functions/utils/metadata/fileUpdates.js', {
-            ...responses, getDatabase: () => db, cleanPersistedMetadata: x => x,
-            batchAddFilesToIndex: async () => ({ success: indexSuccess }), purgePublicFileListCache: async () => {}, purgeRandomFileListCache: async () => {},
+            ...responses, getDatabase: () => getDatabase({ img_url: db }), cleanPersistedMetadata: x => x,
+            purgePublicFileListCache: async () => {}, purgeRandomFileListCache: async () => {},
         });
         const reader = await readerModule();
         const calls = [];
@@ -200,13 +203,15 @@ describe('automatic tagging with server image bytes', () => {
 
     it('reads and writes once for automatic tags and descriptions without overwriting manual descriptions', async () => {
         const f = await fixture({ descriptionModel: 'vision' });
-        let writes = 0;
+        const writes = [];
         const put = f.db.put;
-        f.db.put = (...args) => { writes++; return put(...args); };
+        f.db.put = (...args) => { writes.push(args[0]); return put(...args); };
         assert.equal(await f.run(), true);
         assert.equal(f.reads(), 1);
         assert.equal(f.calls.length, 1);
-        assert.equal(writes, 1);
+        assert.equal(writes.length, 2);
+        assert.equal(writes[0], 'photo.png');
+        assert.match(writes[1], /^manage@index@operation_/);
         assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata, { ...f.meta, Tags: ['cat'], Description: 'A cat.' });
         await put('photo.png', '', { metadata: { ...f.meta, Description: 'Manual' } });
         await f.run();

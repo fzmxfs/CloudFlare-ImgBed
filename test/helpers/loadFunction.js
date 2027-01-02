@@ -5,14 +5,14 @@ import { dirname, resolve } from 'node:path';
 let sequence = 0;
 
 // Keep shared validation and permission rules real when isolating external dependencies.
-// serverImports.mjs checks unmodified imports with the production loader.
+// The Worker smoke test loads unmodified routes with the production loader.
 export async function loadFunction(path, mocks = {}, globals = {}) {
     const filename = resolve(path);
     const key = `__functionTest${sequence++}`;
     globalThis[key] = { mocks, globals };
     let source = await readFile(filename, 'utf8');
     source = source.replace(/^import\s+\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"];\r?\n/gm, (_, names, specifier) => {
-        if (/\/(?:fileBatch|fileId|managePermissions|mimeTypes|uploadFormat|metadataSecurity)(?:\.js)?$/.test(specifier)) {
+        if (/\/(?:common\/runtime|binding|fileBatch|fileId|managePermissions|mimeTypes|uploadFormat|metadataSecurity|storageRouting|deletion|database\/(?:errors|fileChanges))(?:\.js)?$/.test(specifier)) {
             const modulePath = specifier.endsWith('.js') ? specifier : `${specifier}.js`;
             return `import {${names}} from ${JSON.stringify(pathToFileURL(resolve(dirname(filename), modulePath)).href)};\n`;
         }
